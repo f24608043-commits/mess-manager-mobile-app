@@ -71,6 +71,10 @@ All endpoints under `/api`. Auth: `Authorization: Bearer <jwt>` (except `/api/au
 - `POST /api/sync/push` `{device_id, ops:[{key, op, payload}]}` → `{results:[{key,op,status:applied|duplicate|failed,error?}]}`
   Ops: `purchase.create, payment.create, issue.create, wastage.create, adjustment.request, adjustment.decide, transfer.create, transfer.complete, meal.issue, meal.complete, expense.create, item.create, supplier.create, recipe.create, meal_plan.create`
 - `GET /api/sync/pull?since=<iso>` → `{synced_at, data:{...all tables...}}`
+  Returns 27 tables incl. `recipe_ingredients`, `stock_batches`, `audit_logs`.
+  Mutable tables are filtered by `coalesce(updated_at, created_at)` so updates
+  (meal completion, payment status, approvals) propagate — upsert by primary
+  key; `stock_balances` is always returned in full.
 
 ## Roles
 `admin` > `storekeeper` > `cook` > `accountant` > `auditor` (read-only). Server enforces per-route.

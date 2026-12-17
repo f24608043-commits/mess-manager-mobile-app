@@ -7,7 +7,7 @@ A complete digital mess management system: **Flutter mobile app + Next.js web ap
 ```
 server/   Fastify + TypeScript REST API, Postgres schema/migrations, seed data
 web/      Next.js 15 + TypeScript + Tailwind + Dexie.js (offline-first)
-mobile/   Flutter app (Riverpod + Drift + Dio) — offline-first
+mobile/   React Native (Expo) + TypeScript app — expo-sqlite offline DB + sync queue
 shared    API contract: docs/API.md
 docs/     API.md — full endpoint reference for both clients
 ```
@@ -62,13 +62,13 @@ See `docs/API.md` for the complete contract shared by web and mobile.
 
 ## Mobile app
 
-See `mobile/README.md` for Flutter setup (Drift build_runner, API_BASE
-dart-define for emulator `10.0.2.2` vs physical device IP).
+See `mobile/README.md` for Expo setup (`npx expo start`, API_BASE via
+`EXPO_PUBLIC_API_URL`, emulator `10.0.2.2` vs device LAN IP, EAS Build).
 
 ## Roadmap status
 
 Implemented in this scaffold: full schema, auth/roles, catalog, purchases +
 supplier payments, stock issues/wastage/adjustments/transfers, recipes,
 meal calculate/issue/complete, expenses/budgets, reports + dashboard, sync
-push/pull, seed data, and both client apps (web verified build; Flutter code
-complete pending SDK verification).
+push/pull, seed data, and both client apps (web build verified; mobile
+code complete pending Expo/SDK verification).

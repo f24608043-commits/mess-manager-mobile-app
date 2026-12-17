@@ -205,45 +205,58 @@ export async function syncRoutes(app: FastifyInstance) {
     const org = req.user.org_id;
     const s = `${since}`;
 
-    const [items, categories, units, warehouses, suppliers, recipes, balances,
-      movements, purchases, purchaseItems, payments, meals, consumptions, returns,
+    // Mutable tables filter on greatest change time so updates (meal completion,
+    // payment status, approvals, edits) are picked up, not just inserts.
+    const chg = (col: string) => `coalesce(${col}, created_at) >= $2`;
+
+    const [items, categories, units, warehouses, suppliers, recipes, recipeIngredients, balances,
+      movements, batches, purchases, purchaseItems, payments, meals, consumptions, mealReturns,
       issues, issueItems, wastage, adjustments, transfers, expenses, budgets,
-      plans, users, notifications] = await Promise.all([
-      query(`select * from items where org_id=$1`, [org]),
+      plans, users, notifications, auditLogs] = await Promise.all([
+      query(`select * from items where org_id=$1 and ${chg('updated_at')}`, [org, s]),
       query(`select * from categories where org_id=$1`, [org]),
       query(`select * from units where org_id is null or org_id=$1`, [org]),
       query(`select * from warehouses where org_id=$1`, [org]),
-      query(`select * from suppliers where org_id=$1`, [org]),
-      query(`select * from recipes where org_id=$1`, [org]),
+      query(`select * from suppliers where org_id=$1 and ${chg('updated_at')}`, [org, s]),
+      query(`select * from recipes where org_id=$1 and ${chg('updated_at')}`, [org, s]),
+      query(
+        `select ri.* from recipe_ingredients ri
+         join recipes r on r.id=ri.recipe_id
+         where r.org_id=$1 and (ri.created_at >= $2 or coalesce(r.updated_at, r.created_at) >= $2)`,
+        [org, s]),
       query(
         `select sb.* from stock_balances sb join items i on i.id=sb.item_id where i.org_id=$1`, [org]),
       query(`select * from stock_movements where org_id=$1 and occurred_at >= $2`, [org, s]),
-      query(`select * from purchases where org_id=$1 and created_at >= $2`, [org, s]),
+      query(`select * from stock_batches where org_id=$1 and received_at >= $2`, [org, s]),
+      query(`select * from purchases where org_id=$1 and ${chg('updated_at')}`, [org, s]),
       query(
         `select pi.* from purchase_items pi join purchases p on p.id=pi.purchase_id
-         where p.org_id=$1 and p.created_at >= $2`, [org, s]),
+         where p.org_id=$1 and coalesce(p.updated_at, p.created_at) >= $2`, [org, s]),
       query(`select * from supplier_payments where org_id=$1 and created_at >= $2`, [org, s]),
-      query(`select * from meals where org_id=$1 and created_at >= $2`, [org, s]),
+      query(`select * from meals where org_id=$1 and ${chg('updated_at')}`, [org, s]),
       query(
         `select mc.* from meal_consumptions mc join meals m on m.id=mc.meal_id
-         where m.org_id=$1 and m.created_at >= $2`, [org, s]),
+         where m.org_id=$1 and coalesce(m.updated_at, m.created_at) >= $2`, [org, s]),
       query(
-        `select mr.* from meal_returns mr join meals m on m.id=mr.meal_id
-         where m.org_id=$1 and m.created_at >= $2`, [org, s]),
-      query(`select * from stock_issues where org_id=$1 and created_at >= $2`, [org, s]),
+        `select mr.* from meal_returns mr
+         where mr.created_at >= $2
+           and exists (select 1 from meals m where m.id=mr.meal_id and m.org_id=$1)`,
+        [org, s]),
+      query(`select * from stock_issues where org_id=$1 and ${chg('updated_at')}`, [org, s]),
       query(
         `select sii.* from stock_issue_items sii join stock_issues si on si.id=sii.issue_id
-         where si.org_id=$1 and si.created_at >= $2`, [org, s]),
+         where si.org_id=$1 and coalesce(si.updated_at, si.created_at) >= $2`, [org, s]),
       query(`select * from wastage where org_id=$1 and created_at >= $2`, [org, s]),
-      query(`select * from stock_adjustments where org_id=$1 and created_at >= $2`, [org, s]),
-      query(`select * from stock_transfers where org_id=$1 and created_at >= $2`, [org, s]),
+      query(`select * from stock_adjustments where org_id=$1 and ${chg('updated_at')}`, [org, s]),
+      query(`select * from stock_transfers where org_id=$1 and ${chg('updated_at')}`, [org, s]),
       query(`select * from expenses where org_id=$1 and created_at >= $2`, [org, s]),
       query(`select * from budgets where org_id=$1`, [org]),
-      query(`select * from meal_plans where org_id=$1 and created_at >= $2`, [org, s]),
-      query(`select id, username, display_name, role, is_active from users where org_id=$1`, [org]),
+      query(`select * from meal_plans where org_id=$1 and ${chg('updated_at')}`, [org, s]),
+      query(`select id, username, display_name, role, is_active, updated_at from users where org_id=$1 and ${chg('updated_at')}`, [org, s]),
       query(
         `select * from notifications where org_id=$1 and (user_id=$2 or user_id is null)`,
         [org, req.user.id]),
+      query(`select * from audit_logs where org_id=$1 and created_at >= $2 order by created_at desc limit 1000`, [org, s]),
     ]);
 
     return {
@@ -251,12 +264,14 @@ export async function syncRoutes(app: FastifyInstance) {
       since: s,
       data: {
         items, categories, units, warehouses, suppliers, recipes,
-        stock_balances: balances, stock_movements: movements,
+        recipe_ingredients: recipeIngredients,
+        stock_balances: balances, stock_movements: movements, stock_batches: batches,
         purchases, purchase_items: purchaseItems, supplier_payments: payments,
-        meals, meal_consumptions: consumptions, meal_returns: returns,
+        meals, meal_consumptions: consumptions, meal_returns: mealReturns,
         stock_issues: issues, stock_issue_items: issueItems,
         wastage, stock_adjustments: adjustments, stock_transfers: transfers,
         expenses, budgets, meal_plans: plans, users, notifications,
+        audit_logs: auditLogs,
       },
     };
   });

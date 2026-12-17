@@ -1,135 +1,111 @@
-# Mess Manager — Mobile App (Flutter)
+# Mess Manager — Mobile App
 
-Offline-first Flutter app for hostel mess food stock & meal management.
-Reads always come from the local Drift/SQLite database; writes are applied
-locally and queued in `sync_queue`, then pushed to the server when online.
+Offline-first React Native (Expo) app for hostel mess food stock & meal management.
+Talks to the Mess Manager REST API (`server/`) and keeps a full local copy of the
+data in SQLite so every screen works without internet. Writes are queued locally
+and pushed to `/api/sync/push` when connectivity returns.
 
-## Stack
+## Requirements
 
-- Flutter (Dart 3) · `flutter_riverpod` · `drift` + `sqlite3_flutter_libs`
-- `dio` (API client with Bearer-token auth) · `connectivity_plus`
-- `flutter_secure_storage` (JWT) · `go_router` · `intl` · `uuid`
+- Node.js 18+ and npm
+- Expo Go app (Android/iOS) **or** a development build (`npx expo run:android`)
+- The Mess Manager API server running (`server/`)
 
 ## Setup
 
 ```bash
 cd mobile
-flutter pub get
-
-# Generate Drift code (creates lib/data/local/database.g.dart)
-dart run build_runner build --delete-conflicting-outputs
+npm install
+npx expo start
 ```
 
-If the `android/` platform folder is incomplete, regenerate it once
-(existing files such as the manifest are preserved):
+Scan the QR code with Expo Go, or press `a` for an Android emulator.
+
+## API base URL
+
+Resolution order:
+
+1. `EXPO_PUBLIC_API_URL` environment variable (recommended)
+2. `extra.apiUrl` in `app.json`
+3. Platform default: Android emulator → `http://10.0.2.2:4000`, everything else → `http://localhost:4000`
+
+| Device | Value |
+|---|---|
+| Android emulator | `http://10.0.2.2:4000` (default, already works) |
+| Physical device (same Wi-Fi) | `http://<your-PC-LAN-IP>:4000` |
+| iOS simulator | `http://localhost:4000` |
+
+Set it via `.env` in this folder:
+
+```
+EXPO_PUBLIC_API_URL=http://192.168.1.10:4000
+```
+
+The server must listen on `0.0.0.0` (not just localhost) for physical devices.
+
+## Demo logins
+
+| User | Password | Role |
+|---|---|---|
+| `admin` | `admin123` | admin (everything) |
+| `storekeeper` | `store123` | storekeeper |
+| `cook` | `cook123` | cook |
+| `accountant` | `acc123` | accountant |
+
+## Building a standalone APK
 
 ```bash
-flutter create --platforms=android .
+# dev client
+npx expo run:android
+
+# or EAS build (cloud)
+npm i -g eas-cli
+eas build --platform android --profile preview
 ```
-
-## Running
-
-The API base URL defaults to `http://10.0.2.2:4000` (Android emulator →
-host machine). Override with `--dart-define`:
-
-```bash
-# Android emulator (default — no flag needed)
-flutter run
-
-# Android emulator, explicit
-flutter run --dart-define=API_BASE=http://10.0.2.2:4000
-
-# Physical device — use your PC's LAN IP
-flutter run --dart-define=API_BASE=http://192.168.1.10:4000
-
-# Desktop / same machine
-flutter run -d windows --dart-define=API_BASE=http://localhost:4000
-```
-
-Make sure the Fastify server is running (`server/`, port 4000) and the
-phone/emulator can reach it. For physical devices the phone must be on the
-same Wi-Fi network.
-
-### Demo logins
-
-| Role         | Username       | Password  |
-|--------------|----------------|-----------|
-| Admin        | `admin`        | `admin123`|
-| Storekeeper  | `storekeeper`  | `store123`|
-| Cook         | `cook`         | `cook123` |
-| Accountant   | `accountant`   | `acc123`  |
 
 ## Architecture
 
 ```
-lib/
-  main.dart / app.dart           entry + MaterialApp.router
-  core/
-    config.dart                  API_BASE dart-define
-    theme.dart                   emerald green theme
-    api.dart                     Dio client + providers
-    auth.dart                    login/logout/session state
-    token_storage.dart           JWT in flutter_secure_storage
-    router.dart                  go_router route table
-    sync.dart                    SyncService + sync status provider
-    data_providers.dart          Drift-backed list providers
-    widgets.dart                 AppScaffold, SyncBanner, StatCard…
-  data/
-    local/database.dart          Drift schema (mess_manager.db)
-    local/db_helpers.dart        generic query/upsert + stock math
-    remote/*_api.dart            per-domain REST clients (docs/API.md)
-    remote/refresh.dart          API → Drift refresh helpers
-    repositories/repository.dart offline-first write ops + sync enqueue
-  features/
-    auth/      splash + login
-    home/      dashboard (period toggle, stats, quick actions, alerts)
-    stock/     list, detail (ledger + receive/issue/waste), add/edit item
-    purchases/ list, new (multi-item, live totals), detail + payments
-    meals/     plans/recipes/history, recipe editor, prepare, complete
-    ops/       issues, wastage, verification, transfers, shopping list
-    finance/   expenses, budgets
-    more/      suppliers, reports, users, notifications, audit,
-               settings, sync queue, logout
+App.tsx                  navigators (bottom tabs + native stack), sync banner
+src/
+  api.ts                 REST client, token/session storage, API_BASE resolution
+  auth.tsx               login/logout/session context (SecureStore + AsyncStorage)
+  db.ts                  expo-sqlite schema (mirrors server), stock math, local writes
+  sync.tsx               sync engine + status context (NetInfo-driven push/pull)
+  hooks.ts               useQuery — reactive SQLite queries
+  catalog.ts             item/warehouse/category/unit query helpers
+  theme.ts               colors, money/date formatting
+  components.tsx         shared UI kit (big buttons, cards, pickers, badges)
+  screens/               Login, Home, Stock, Purchases, Meals, More + sub-screens
 ```
 
-### Offline-first rules
+### Offline-first data flow
 
-- All reads: Drift (`customSelect`/`customStatement` over the schema).
-- All writes: local insert + row in `sync_queue` `{key(uuid), op, payload,
-  status, attempts, last_error, created_at}`.
-- `SyncService` (started after login) watches connectivity; when online it
-  POSTs `/api/sync/push` in batches of ≤100 ops, marks results, then GETs
-  `/api/sync/pull?since=` and bulk-upserts into Drift.
-- Local stock math mirrors the server sign rules
-  (`purchase_receive/return/transfer_in/opening +`;
-  `meal_issue/manual_issue/wastage/transfer_out −`; `adjustment` signed)
-  so balances stay accurate offline. Server stays authoritative on sync.
-- All created entities use client-generated UUIDs → idempotent creates.
+- **Reads** always come from SQLite (`src/db.ts`), so every screen works offline.
+- **Writes** are applied to SQLite immediately *and* enqueued in the local
+  `sync_queue` table with a client-generated UUID idempotency key.
+- The sync engine (`src/sync.tsx`) watches NetInfo. When online it pushes queued
+  ops in batches of ≤100 to `POST /api/sync/push`, then pulls
+  `GET /api/sync/pull?since=<lastSync>` and upserts every table.
+- Ops use the exact server op names (`purchase.create`, `meal.issue`,
+  `adjustment.decide`, …) and payloads documented in `docs/API.md`.
+- A banner on every screen shows `Offline / Syncing / N pending / All synced`.
+- **Local stock math** mirrors `server/src/lib/stock.ts`: inbound movements
+  (`purchase_receive`, `transfer_in`, `return`, `opening`) add qty with weighted
+  average cost; outbound (`meal_issue`, `manual_issue`, `wastage`,
+  `transfer_out`) subtract; `adjustment` applies a signed delta. After sync the
+  server is authoritative and overwrites local balances.
 
-### Sync ops used
+### Known limitation
 
-`item.create`, `supplier.create`, `purchase.create`, `payment.create`,
-`issue.create`, `wastage.create`, `adjustment.request`,
-`adjustment.decide`, `transfer.create`, `transfer.complete`,
-`meal_plan.create`, `recipe.create`, `meal.issue`, `meal.complete`,
-`expense.create` — matching `docs/API.md`.
+`GET /api/sync/pull` does not include `recipe_ingredients`, `stock_batches`, or
+`audit_logs`. The app fetches recipe ingredients via `GET /api/recipes` (online)
+after each sync; stock batches are server-internal, and the audit log screen
+requires a connection. Purchases whose `amount_paid`/`status` change due to a
+later payment may lag one sync cycle locally (full data on next cold login).
 
-## Android notes
+## Design notes
 
-- `AndroidManifest.xml` has `INTERNET` permission and
-  `usesCleartextTraffic="true"` for dev HTTP. **For production**, set it to
-  `false` and serve the API over HTTPS.
-- App icons: drop PNGs into `android/app/src/main/res/mipmap-*/` or use
-  `flutter_launcher_icons`; the manifest already references
-  `@mipmap/ic_launcher`.
-
-## Known limitations
-
-- Budgets have no sync op in the API contract — `PUT /api/budgets/:month`
-  is called directly when online; offline changes are local-only.
-- Item/recipe edits are applied locally (no update op exists); the server
-  copy is refreshed on the next sync pull.
-- Ad-hoc quick receive on the item detail screen is recorded as a
-  supplier-less purchase so it syncs correctly.
-- `flutter analyze`/`build_runner` could not be run in the build
-  environment — run `dart run build_runner build` before first run.
+Emerald green (#087A40 / #04552D), off-white background, white rounded cards,
+orange = low stock, red = out of stock / debt, `Rs.` currency formatting.
+Large touch targets and plain-language labels for non-technical mess staff.
