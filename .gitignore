@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.next/
+build/
+.dart_tool/
+.flutter-plugins
+*.log
+.env
+.env.local
+*.iml
+.idea/
+.vscode/
+local.properties
+*.sqlite
+*.db
+.pglite-data/
+coverage/
