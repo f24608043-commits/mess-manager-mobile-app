@@ -31,9 +31,16 @@ async function defaultWarehouse(orgId: string) {
   return w?.id ?? null;
 }
 
+/** Must be called with the tx client — pool-level queries inside a tx deadlock on embedded Postgres. */
+async function defaultWarehouseTx(q: any, orgId: string) {
+  const r = await q.query(
+    `select id from warehouses where org_id=$1 and is_active order by created_at limit 1`, [orgId]);
+  return r.rows[0]?.id ?? null;
+}
+
 const OPS: Record<string, OpHandler> = {
   'purchase.create': async (c, org, uid, p) =>
-    createPurchase(c, org, uid, await defaultWarehouse(org), p),
+    createPurchase(c, org, uid, await defaultWarehouseTx(c, org), p),
   'payment.create': (c, org, uid, p) => recordSupplierPayment(c, org, uid, p),
   'issue.create': (c, org, uid, p) => createIssue(c, org, uid, p),
   'wastage.create': (c, org, uid, p) => createWastage(c, org, uid, p),
@@ -43,7 +50,7 @@ const OPS: Record<string, OpHandler> = {
   'transfer.create': (c, org, uid, p) => createTransfer(c, org, uid, p),
   'transfer.complete': (c, org, uid, p) => completeTransfer(c, org, uid, p.id ?? p.transfer_id),
   'meal.issue': async (c, org, uid, p) => {
-    if (!p.warehouse_id) p.warehouse_id = await defaultWarehouse(org);
+    if (!p.warehouse_id) p.warehouse_id = await defaultWarehouseTx(c, org);
     return issueMeal(c, org, uid, p);
   },
   'meal.complete': (c, org, uid, p) => completeMeal(c, org, uid, p.id ?? p.meal_id, p.payload ?? p),
@@ -94,6 +101,43 @@ const OPS: Record<string, OpHandler> = {
         [id, ing.item_id, Number(ing.qty)]);
     }
     return { id, duplicate: false };
+  },
+  'budget.set': async (c, org, uid, p) => {
+    await c.query(
+      `insert into budgets(org_id,month,amount) values($1,($2||'-01')::date,$3)
+       on conflict (org_id,month) do update set amount=$3`,
+      [org, p.month, Number(p.amount)]);
+    return { ok: true };
+  },
+  'item.update': async (c, org, uid, p) => {
+    const cols = ['name', 'name_ur', 'category_id', 'unit_id', 'min_stock',
+      'storage_location', 'warehouse_id', 'image_url', 'tracks_expiry', 'is_active'] as const;
+    const sets: string[] = [];
+    const params: any[] = [p.id, org];
+    for (const col of cols) {
+      if (p[col] !== undefined) { params.push(p[col]); sets.push(`${col}=$${params.length}`); }
+    }
+    if (!sets.length) return { id: p.id, duplicate: true };
+    await c.query(`update items set ${sets.join(',')} where id=$1 and org_id=$2`, params);
+    return { id: p.id, updated: true };
+  },
+  'recipe.update': async (c, org, uid, p) => {
+    const sets: string[] = [];
+    const params: any[] = [p.id, org];
+    for (const col of ['name', 'name_ur', 'meal_type', 'base_servings', 'notes', 'is_active'] as const) {
+      if (p[col] !== undefined) { params.push(p[col]); sets.push(`${col}=$${params.length}`); }
+    }
+    if (sets.length) {
+      await c.query(`update recipes set ${sets.join(',')} where id=$1 and org_id=$2`, params);
+    }
+    if (Array.isArray(p.ingredients)) {
+      await c.query(`delete from recipe_ingredients where recipe_id=$1`, [p.id]);
+      for (const ing of p.ingredients) {
+        await c.query(`insert into recipe_ingredients(recipe_id,item_id,qty) values($1,$2,$3)`,
+          [p.id, ing.item_id, Number(ing.qty)]);
+      }
+    }
+    return { id: p.id, updated: true };
   },
   'meal_plan.create': async (c, org, uid, p) => {
     const id = p.id ?? crypto.randomUUID();

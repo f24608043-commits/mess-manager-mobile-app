@@ -15,6 +15,7 @@ async function main() {
     await pool.end();
     return;
   }
+  // To reseed from scratch: stop the server and delete server/.pglite-data, then migrate+seed.
 
   await tx(async c => {
     const org = await c.query(
@@ -144,6 +145,7 @@ async function main() {
       await applyMovement(c, {
         id: crypto.randomUUID(), orgId, itemId: itemId[name], warehouseId: whMain,
         type: 'opening', qty, unitCost: cost, refType: 'opening', note: 'Opening stock',
+        occurredAt: new Date(Date.now() - 30 * 86400000).toISOString(),
       });
     }
 
