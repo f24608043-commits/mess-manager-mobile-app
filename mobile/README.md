@@ -32,13 +32,27 @@ The app needs **no API server** — it is fully self-contained.
 
 ## Building a standalone APK
 
-```bash
-# dev client
-npx expo run:android
+Local build (requires JDK 17+ and Android SDK):
 
-# production APK (cloud build, no local Android toolchain needed)
+```bash
+JAVA_HOME="C:\Program Files\Android\Android Studio\jbr" \
+ANDROID_HOME="$LOCALAPPDATA/Android/Sdk" \
+npx expo run:android --variant release
+```
+
+The produced APK is at `android/app/build/outputs/apk/release/`.
+
+> Note: on this machine the local Gradle build currently fails in the
+> react-native-screens/expo-modules-core C++ link step (`std::__ndk1` symbols
+> unresolved) — an NDK/CMake toolchain issue in the local SDK, not app code.
+> The reliable path is a cloud build:
+
+```bash
 npx eas-cli@latest build --platform android --profile preview
 ```
+
+(EAS needs a free Expo account; no `eas.json` is required for a preview APK —
+add one with `"preview": {"android": {"buildType": "apk"}}` if prompted.)
 
 ## Architecture
 
