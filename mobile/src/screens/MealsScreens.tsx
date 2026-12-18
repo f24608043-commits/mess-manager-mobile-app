@@ -1,38 +1,50 @@
 import React, { useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Modal, FlatList } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Modal, FlatList, TextInput, ScrollView, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigation } from '@react-navigation/native';
 import { randomUUID } from 'expo-crypto';
 import { useQuery } from '../hooks';
-import { all, get } from '../db';
+import {
+  all, get, exec, listItems, listRecipes, recipeIngredients,
+  planCreate, planUpdate, planDelete, planDishes, recipeCreate, recipeUpdate,
+  recipeDelete, mealRequirements, mealIssue, mealComplete, mealDelete,
+  defaultWarehouseId, notifyDbChange,
+} from '../db';
+import { useLang } from '../i18n';
+import { colors, num, qty as fmtQty, fmtDate, today, addDays } from '../theme';
+import {
+  Screen, Card, Row, Muted, Title, SectionTitle, Chip, ListRow, Empty, Loading,
+  Badge, Picker, Field, Btn, ErrorBox, Confirm, AppHeader,
+} from '../components';
 import * as db from '../db';
-import { listItems, listWarehouses, defaultWarehouseId, recipeWithItems } from '../catalog';
-import { api, getAuthToken } from '../api';
-import { colors, money, num, qty as fmtQty, fmtDate, today, todayLabel } from '../theme';
-import { Screen, Card, Row, Muted, Title, SectionTitle, ListRow, Empty, Loading, Badge, Picker, Field, Btn, ErrorBox, Chip } from '../components';
-import { enqueue, useSync } from '../sync';
-import { useAuth } from '../auth';
 
-const MEAL_TYPES = ['breakfast', 'lunch', 'dinner', 'tea', 'snack', 'event'];
+const MEAL_TYPES = ['breakfast', 'lunch', 'dinner', 'tea', 'snacks', 'event'];
 
-// ================= Top-level meals screen with 4 tabs =================
+// ======================================================================
+// Top-level: 4 internal sections
+// ======================================================================
 export default function MealsScreen() {
-  const [tab, setTab] = useState<'planner' | 'recipes' | 'prepare' | 'history'>('planner');
+  const [tab, setTab] = useState<'planner' | 'menu' | 'prepare' | 'history'>('planner');
+  const { t } = useLang();
+  const labels: Record<string, string> = {
+    planner: t('mealPlanner'), menu: t('menuBuilder'),
+    prepare: t('prepareMeal'), history: t('mealHistory'),
+  };
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      <View style={{ paddingHorizontal: 16, paddingTop: 12 }}>
-        <Title>Meals</Title>
+      <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
+        <AppHeader title={t('meals')} />
         <View style={s.tabs}>
-          {([['planner', 'Planner'], ['recipes', 'Recipes'], ['prepare', 'Prepare'], ['history', 'History']] as const).map(([k, l]) => (
+          {(['planner', 'menu', 'prepare', 'history'] as const).map(k => (
             <TouchableOpacity key={k} style={[s.tab, tab === k && s.tabOn]} onPress={() => setTab(k)}>
-              <Text style={[s.tabText, tab === k && { color: '#fff' }]}>{l}</Text>
+              <Text style={[s.tabText, tab === k && { color: '#fff' }]} numberOfLines={1}>{labels[k]}</Text>
             </TouchableOpacity>
           ))}
         </View>
       </View>
       <View style={{ flex: 1 }}>
-        {tab === 'planner' && <PlannerTab />}
-        {tab === 'recipes' && <RecipesTab goPrepare={(id: string) => { setTab('prepare'); }} />}
+        {tab === 'planner' && <PlannerTab goPrepare={() => setTab('prepare')} />}
+        {tab === 'menu' && <MenuBuilderTab />}
         {tab === 'prepare' && <PrepareTab />}
         {tab === 'history' && <HistoryTab />}
       </View>
@@ -40,559 +52,699 @@ export default function MealsScreen() {
   );
 }
 
-// ================= Planner =================
-function PlannerTab() {
+// ======================================================================
+// Meal Planner — schedule meals per date, multiple dishes per meal
+// ======================================================================
+function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
   const nav = useNavigation<any>();
-  const [showForm, setShowForm] = useState(false);
-  const [recipeId, setRecipeId] = useState<string | null>(null);
-  const [customName, setCustomName] = useState('');
+  const { t } = useLang();
   const [date, setDate] = useState(today());
-  const [mealType, setMealType] = useState('lunch');
-  const [servings, setServings] = useState('');
-  const [err, setErr] = useState('');
+  const [showForm, setShowForm] = useState(false);
+  const [editPlan, setEditPlan] = useState<any | null>(null);
+  const [view, setView] = useState<'day' | 'week'>('day');
 
   const plans = useQuery<any[]>(() =>
-    all(`select mp.*, r.name as recipe_name, r.name_ur as recipe_name_ur
-         from meal_plans mp left join recipes r on r.id=mp.recipe_id
-         where mp.meal_date >= date('now','-7 days') order by mp.meal_date, mp.meal_type limit 300`), []);
-  const recipes = useQuery<any[]>(() => all(`select * from recipes where is_active=1 order by name`), []);
+    all(`select * from meal_plans where meal_date=? order by meal_type`, [date]), [date]);
+  const weekPlans = useQuery<any[]>(() => {
+    const start = addDays(date, -((new Date(date + 'T00:00:00').getDay() + 6) % 7)); // Monday
+    return all(`select * from meal_plans where meal_date>=? and meal_date<=?
+                order by meal_date, meal_type`, [start, addDays(start, 6)]);
+  }, [date]);
 
-  const save = async () => {
-    if (!recipeId && !customName.trim()) { setErr('Choose a recipe or enter a meal name'); return; }
-    const id = randomUUID();
-    const payload = {
-      id, recipe_id: recipeId ?? undefined, custom_name: customName.trim() || undefined,
-      meal_date: date, meal_type: mealType, planned_servings: num(servings) || undefined,
-    };
-    await db.localMealPlanCreate(payload);
-    await enqueue('meal_plan.create', payload);
-    setShowForm(false); setErr(''); setCustomName(''); setRecipeId(null);
+  const copyDay = async (fromDate: string, toDate: string) => {
+    const src = await all<any>(`select * from meal_plans where meal_date=?`, [fromDate]);
+    for (const p of src) {
+      const dishes = await planDishes(p.id);
+      await planCreate({
+        meal_date: toDate, meal_type: p.meal_type,
+        expected_people: p.expected_people, notes: p.notes,
+        dishes: dishes.map((d: any) => ({ recipe_id: d.recipe_id, custom_name: d.custom_name })),
+      });
+    }
   };
 
-  const byDate = new Map<string, any[]>();
-  for (const p of plans.data ?? []) {
-    const arr = byDate.get(p.meal_date) ?? [];
-    arr.push(p); byDate.set(p.meal_date, arr);
+  const del = (p: any) => {
+    Alert.alert('Delete plan?', 'This removes the planned meal (no stock affected).', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: () => planDelete(p.id) },
+    ]);
+  };
+
+  return (
+    <Screen>
+      {/* date navigation */}
+      <View style={s.dateNav}>
+        <TouchableOpacity onPress={() => setDate(addDays(date, -1))} style={s.dateBtn}>
+          <Ionicons name="chevron-back" size={20} color={colors.primary} />
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => setDate(today())}>
+          <Text style={s.dateText}>{fmtDate(date)}{date === today() ? ` · ${t('today')}` : ''}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => setDate(addDays(date, 1))} style={s.dateBtn}>
+          <Ionicons name="chevron-forward" size={20} color={colors.primary} />
+        </TouchableOpacity>
+        <View style={{ flex: 1 }} />
+        <Chip label={view === 'day' ? 'Week' : 'Day'} active={false}
+          onPress={() => setView(view === 'day' ? 'week' : 'day')} />
+      </View>
+      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Btn small outline label="⧉ Yesterday" icon="copy-outline" color={colors.primaryDark}
+            onPress={() => copyDay(addDays(date, -1), date)} />
+          <Btn small outline label="⧉ Last week" icon="copy-outline" color={colors.primaryDark}
+            onPress={() => copyDay(addDays(date, -7), date)} />
+        </View>
+        <Btn small label={`+ ${t('planMeal')}`} icon="add" onPress={() => { setEditPlan(null); setShowForm(true); }} />
+      </View>
+
+      {showForm && (
+        <PlanForm
+          date={date} plan={editPlan}
+          onClose={() => { setShowForm(false); setEditPlan(null); }} />
+      )}
+
+      {view === 'day' ? (
+        <>
+          {MEAL_TYPES.map(mt => {
+            const ps = (plans.data ?? []).filter(p => p.meal_type === mt);
+            if (!ps.length && mt !== 'lunch') return null;
+            return (
+              <View key={mt}>
+                <SectionTitle>{t(mt as any) ?? mt}</SectionTitle>
+                {ps.map(p => <PlanCard key={p.id} plan={p} onEdit={() => { setEditPlan(p); setShowForm(true); }} onDelete={() => del(p)} onCook={goPrepare} />)}
+                {!ps.length && <Card><Muted>No {mt} planned</Muted></Card>}
+              </View>
+            );
+          })}
+          {!(plans.data ?? []).length && !plans.loading && (
+            <Empty text="No meals planned — tap '+ Plan Meal'" />
+          )}
+        </>
+      ) : (
+        <WeekView start={addDays(date, -((new Date(date + 'T00:00:00').getDay() + 6) % 7))} plans={weekPlans.data ?? []} />
+      )}
+    </Screen>
+  );
+}
+
+function PlanCard({ plan, onEdit, onDelete, onCook }: {
+  plan: any; onEdit: () => void; onDelete: () => void; onCook: () => void;
+}) {
+  const dishes = useQuery<any[]>(() => planDishes(plan.id), [plan.id]);
+  return (
+    <Card>
+      <Row style={{ justifyContent: 'space-between' }}>
+        <View style={{ flex: 1 }}>
+          <Text style={{ fontWeight: '800', color: colors.text, textTransform: 'capitalize' }}>
+            {plan.meal_type}
+            {plan.expected_people ? ` · ${plan.expected_people} servings` : ''}
+          </Text>
+          {(dishes.data ?? []).map((d: any) => (
+            <Text key={d.id} style={{ color: colors.text, fontSize: 14, marginTop: 2 }}>
+              • {d.recipe_name ?? d.custom_name}
+            </Text>
+          ))}
+          {plan.notes ? <Muted>{plan.notes}</Muted> : null}
+        </View>
+        <View style={{ alignItems: 'flex-end' }}>
+          <Badge text={(plan.status ?? 'planned').toUpperCase()}
+            color={plan.status === 'completed' ? '#fff' : plan.status === 'cooking' ? '#fff' : colors.primaryDark}
+            bg={plan.status === 'completed' ? colors.primary : plan.status === 'cooking' ? colors.orange : colors.primaryLight} />
+          <View style={{ flexDirection: 'row', marginTop: 8 }}>
+            {plan.status !== 'completed' && (
+              <TouchableOpacity onPress={onCook} style={s.miniBtn}>
+                <Ionicons name="flame-outline" size={15} color="#fff" />
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity onPress={onEdit} style={[s.miniBtn, { backgroundColor: colors.blue, marginLeft: 6 }]}>
+              <Ionicons name="create-outline" size={15} color="#fff" />
+            </TouchableOpacity>
+            <TouchableOpacity onPress={onDelete} style={[s.miniBtn, { backgroundColor: colors.red, marginLeft: 6 }]}>
+              <Ionicons name="trash-outline" size={15} color="#fff" />
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Row>
+    </Card>
+  );
+}
+
+function WeekView({ start, plans }: { start: string; plans: any[] }) {
+  const days = Array.from({ length: 7 }, (_, i) => addDays(start, i));
+  return (
+    <Card>
+      {days.map(d => {
+        const ps = plans.filter(p => p.meal_date === d);
+        return (
+          <View key={d} style={{ paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+            <Text style={{ fontWeight: '800', color: colors.primaryDark }}>{fmtDate(d)}</Text>
+            {ps.length ? ps.map(p => (
+              <Muted key={p.id}>{p.meal_type}: {p.expected_people ?? '?'} ppl · {p.status}</Muted>
+            )) : <Muted>No meals</Muted>}
+          </View>
+        );
+      })}
+    </Card>
+  );
+}
+
+// ---------- plan form (create / edit) ----------
+function PlanForm({ date, plan, onClose }: { date: string; plan: any | null; onClose: () => void }) {
+  const { t } = useLang();
+  const [mealType, setMealType] = useState(plan?.meal_type ?? 'lunch');
+  const [mealDate, setMealDate] = useState(plan?.meal_date ?? date);
+  const [people, setPeople] = useState(plan?.expected_people ? String(plan.expected_people) : '');
+  const [notes, setNotes] = useState(plan?.notes ?? '');
+  const [dishes, setDishes] = useState<{ recipe_id?: string; custom_name?: string }[]>([]);
+  const [custom, setCustom] = useState('');
+  const [err, setErr] = useState('');
+
+  const recipes = useQuery<any[]>(() => listRecipes(), []);
+  const existing = useQuery<any[]>(() => plan ? planDishes(plan.id) : Promise.resolve([]), [plan?.id]);
+  // initialize dish selection once the plan's dishes finish loading
+  // (adjust-state-during-render pattern — React-sanctioned derived state)
+  const [initFor, setInitFor] = useState<string | null>(null);
+  if (plan && existing.data && initFor !== plan.id) {
+    setInitFor(plan.id);
+    setDishes(existing.data.map((d: any) => ({ recipe_id: d.recipe_id, custom_name: d.custom_name })));
   }
 
-  return (
-    <Screen>
-      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginBottom: 8 }}>
-        <Btn small label="+ Plan a Meal" icon="add" onPress={() => setShowForm(!showForm)} />
-      </View>
-      {showForm && (
-        <Card>
-          <ErrorBox text={err} />
-          <Picker label="Recipe" value={recipeId}
-            options={(recipes.data ?? []).map((r: any) => ({ id: r.id, label: r.name }))}
-            onSelect={id => setRecipeId(id)} placeholder="Choose recipe (or leave for custom)" />
-          <Field label="Or custom meal name" value={customName} onChange={setCustomName} placeholder="e.g. Vegetable Biryani" />
-          <Field label="Date (YYYY-MM-DD)" value={date} onChange={setDate} />
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 12 }}>
-            {MEAL_TYPES.map(t => <Chip key={t} label={t[0].toUpperCase() + t.slice(1)} active={mealType === t} onPress={() => setMealType(t)} />)}
-          </View>
-          <Field label="Expected servings" value={servings} onChange={setServings} keyboard="numeric" placeholder="e.g. 50" />
-          <Btn label="Save Plan" icon="checkmark" onPress={save} />
-        </Card>
-      )}
-      {plans.loading ? <Loading /> : [...byDate.entries()].map(([d, ps]) => (
-        <View key={d}>
-          <SectionTitle>{d === today() ? `Today — ${todayLabel()}` : fmtDate(d)}</SectionTitle>
-          {ps.map(p => (
-            <Card key={p.id}>
-              <Row style={{ justifyContent: 'space-between' }}>
-                <View style={{ flex: 1 }}>
-                  <Text style={{ fontWeight: '700', color: colors.text }}>
-                    {(p.meal_type ?? '').toUpperCase()} — {p.recipe_name ?? p.custom_name ?? 'Meal'}
-                  </Text>
-                  <Muted>{p.planned_servings ? `${p.planned_servings} servings` : 'servings TBD'}</Muted>
-                </View>
-                <Badge text={p.status?.toUpperCase() ?? 'PLANNED'}
-                  color={p.status === 'completed' ? '#fff' : p.status === 'preparing' ? colors.orange : colors.primaryDark}
-                  bg={p.status === 'completed' ? colors.primary : p.status === 'preparing' ? colors.orangeBg : colors.primaryLight} />
-              </Row>
-            </Card>
-          ))}
-        </View>
-      ))}
-      {!plans.loading && !(plans.data ?? []).length && <Empty text="No meal plans — tap '+ Plan a Meal'" />}
-    </Screen>
-  );
-}
-
-// ================= Recipes =================
-function RecipesTab({ goPrepare }: { goPrepare: (id: string) => void }) {
-  const nav = useNavigation<any>();
-  const [showForm, setShowForm] = useState(false);
-  const recipes = useQuery<any[]>(async () => {
-    const rs = await all<any>(`select * from recipes where is_active=1 order by name`);
-    const ings = await all<any>(`select * from recipe_ingredients`);
-    const its = await all<any>(`select id, name, unit_id from items`);
-    const units = await all<any>(`select id, code from units`);
-    return rs.map(r => ({
-      ...r,
-      ingredients: ings.filter(i => i.recipe_id === r.id).map(i => {
-        const it = its.find(x => x.id === i.item_id);
-        const un = units.find(u => u.id === it?.unit_id);
-        return { ...i, item_name: it?.name, unit_code: un?.code };
-      }),
-    }));
-  }, []);
-
-  return (
-    <Screen>
-      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginBottom: 8 }}>
-        <Btn small label="+ New Recipe" icon="add" onPress={() => nav.navigate('RecipeEditor')} />
-      </View>
-      {(recipes.data ?? []).map(r => (
-        <Card key={r.id}>
-          <Row style={{ justifyContent: 'space-between' }}>
-            <View style={{ flex: 1 }}>
-              <Text style={{ fontWeight: '800', fontSize: 16, color: colors.text }}>{r.name}</Text>
-              <Muted>{r.meal_type ?? 'custom'} · serves {fmtQty(r.base_servings)} · {r.ingredients.length} ingredients</Muted>
-            </View>
-            <TouchableOpacity onPress={() => nav.navigate('RecipeEditor', { id: r.id })} style={{ padding: 6 }}>
-              <Ionicons name="create-outline" size={20} color={colors.primary} />
-            </TouchableOpacity>
-          </Row>
-          <Muted style={{ marginTop: 6 }}>
-            {r.ingredients.slice(0, 4).map((i: any) => `${i.item_name} ${fmtQty(i.qty)}${i.unit_code ? ' ' + i.unit_code : ''}`).join(' · ')}
-            {r.ingredients.length > 4 ? ' …' : ''}
-          </Muted>
-          <View style={{ flexDirection: 'row', marginTop: 10 }}>
-            <View style={{ flex: 1, marginRight: 8 }}>
-              <Btn small outline label="Cook This" icon="flame-outline" color={colors.orange}
-                onPress={() => nav.navigate('PrepareMeal', { recipeId: r.id })} />
-            </View>
-          </View>
-        </Card>
-      ))}
-      {!recipes.loading && !(recipes.data ?? []).length && <Empty text="No recipes yet" />}
-    </Screen>
-  );
-}
-
-// ================= Prepare tab (entry point to the cook flow) =================
-function PrepareTab() {
-  const nav = useNavigation<any>();
-  const recipes = useQuery<any[]>(() => all(`select * from recipes where is_active=1 order by name`), []);
-  const plans = useQuery<any[]>(() =>
-    all(`select mp.*, r.name as recipe_name from meal_plans mp left join recipes r on r.id=mp.recipe_id
-         where mp.meal_date >= date('now','-1 day') and mp.status != 'completed'
-         order by mp.meal_date limit 50`), []);
-  return (
-    <Screen>
-      <SectionTitle>Cook from a plan</SectionTitle>
-      <Card>
-        {(plans.data ?? []).map(p => (
-          <Row key={p.id} style={{ justifyContent: 'space-between', paddingVertical: 7 }}>
-            <View style={{ flex: 1 }}>
-              <Text style={{ fontWeight: '700', color: colors.text }}>{p.recipe_name ?? p.custom_name ?? 'Meal'}</Text>
-              <Muted>{fmtDate(p.meal_date)} · {p.meal_type} · {p.planned_servings ?? '—'} servings</Muted>
-            </View>
-            {p.recipe_id && (
-              <Btn small label="Cook" icon="flame" color={colors.orange}
-                onPress={() => nav.navigate('PrepareMeal', { recipeId: p.recipe_id, planId: p.id })} />
-            )}
-          </Row>
-        ))}
-        {!(plans.data ?? []).length && <Muted>No pending meal plans</Muted>}
-      </Card>
-      <SectionTitle>Or pick any recipe</SectionTitle>
-      <Card>
-        {(recipes.data ?? []).map(r => (
-          <ListRow key={r.id} icon="restaurant-outline" iconColor={colors.orange}
-            title={r.name}
-            sub={`${r.meal_type ?? 'custom'} · serves ${fmtQty(r.base_servings)}`}
-            right={<Ionicons name="chevron-forward" size={18} color={colors.muted} />}
-            onPress={() => nav.navigate('PrepareMeal', { recipeId: r.id })} />
-        ))}
-        {!(recipes.data ?? []).length && <Empty text="No recipes — create one in the Recipes tab" />}
-      </Card>
-    </Screen>
-  );
-}
-
-// ================= Recipe editor =================
-interface IngLine { key: string; item_id: string | null; qty: string }
-export function RecipeEditorScreen({ route }: any) {
-  const nav = useNavigation<any>();
-  const editId = route?.params?.id as string | undefined;
-  const [name, setName] = useState('');
-  const [nameUr, setNameUr] = useState('');
-  const [mealType, setMealType] = useState('lunch');
-  const [baseServings, setBaseServings] = useState('1');
-  const [ings, setIngs] = useState<IngLine[]>([{ key: '1', item_id: null, qty: '' }]);
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  const items = useQuery<any[]>(() => listItems(), []);
-  const existing = useQuery<any>(async () => editId ? recipeWithItems(editId) : null, [editId]);
-
-  React.useEffect(() => {
-    if (existing.data && !name) {
-      setName(existing.data.name ?? '');
-      setNameUr(existing.data.name_ur ?? '');
-      setMealType(existing.data.meal_type ?? 'lunch');
-      setBaseServings(String(existing.data.base_servings ?? 1));
-      if (existing.data.ingredients?.length) {
-        setIngs(existing.data.ingredients.map((i: any, idx: number) => ({
-          key: String(idx), item_id: i.item_id, qty: String(i.qty),
-        })));
-      }
-    }
-  }, [existing.data]);
-
-  const setIng = (key: string, patch: Partial<IngLine>) =>
-    setIngs(ls => ls.map(l => l.key === key ? { ...l, ...patch } : l));
+  const toggleRecipe = (id: string) =>
+    setDishes(ds => ds.some(d => d.recipe_id === id)
+      ? ds.filter(d => d.recipe_id !== id)
+      : [...ds, { recipe_id: id }]);
 
   const save = async () => {
-    if (!name.trim()) { setErr('Recipe name is required'); return; }
-    const valid = ings.filter(i => i.item_id && num(i.qty) > 0);
-    if (!valid.length) { setErr('Add at least one ingredient'); return; }
-    setBusy(true); setErr('');
-    try {
-      const id = editId ?? randomUUID();
-      const payload = {
-        id, name: name.trim(), name_ur: nameUr.trim() || undefined,
-        meal_type: mealType, base_servings: num(baseServings) || 1,
-        ingredients: valid.map(i => ({ item_id: i.item_id, qty: num(i.qty) })),
-      };
-      if (editId) {
-        await db.localRecipeUpdate(payload);
-        await enqueue('recipe.update', payload);
-      } else {
-        await db.localRecipeCreate(payload);
-        await enqueue('recipe.create', payload);
-      }
-      nav.goBack();
-    } catch (e: any) { setErr(e?.message ?? 'Failed'); }
-    finally { setBusy(false); }
+    const allDishes = [...dishes, ...(custom.trim() ? [{ custom_name: custom.trim() }] : [])];
+    if (!allDishes.length) { setErr('Add at least one dish'); return; }
+    const payload = {
+      meal_date: mealDate, meal_type: mealType,
+      expected_people: Number(people) || undefined, notes: notes || undefined,
+      dishes: allDishes,
+    };
+    if (plan) await planUpdate(plan.id, payload);
+    else await planCreate(payload);
+    onClose();
   };
 
   return (
-    <Screen>
-      <Title>{editId ? 'Edit Recipe' : 'New Recipe'}</Title>
-      <Card>
-        <ErrorBox text={err} />
-        <Field label="Recipe name *" value={name} onChange={setName} placeholder="e.g. Chicken Biryani" />
-        <Field label="Name in Urdu (optional)" value={nameUr} onChange={setNameUr} />
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 12 }}>
-          {MEAL_TYPES.map(t => <Chip key={t} label={t[0].toUpperCase() + t.slice(1)} active={mealType === t} onPress={() => setMealType(t)} />)}
+    <Card style={{ borderWidth: 1.5, borderColor: colors.primary }}>
+      <ErrorBox text={err} />
+      <Field label={t('date')} value={mealDate} onChange={setMealDate} placeholder="YYYY-MM-DD" />
+      <View style={{ marginBottom: 12 }}>
+        <Text style={components.fieldLabelStyle}>Meal type</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+          {MEAL_TYPES.map(mt => (
+            <Chip key={mt} label={mt[0].toUpperCase() + mt.slice(1)} active={mealType === mt}
+              onPress={() => setMealType(mt)} />
+          ))}
         </View>
-        <Field label="Base servings (this recipe makes)" value={baseServings} onChange={setBaseServings} keyboard="decimal-pad" />
-      </Card>
-      <SectionTitle>Ingredients</SectionTitle>
-      <Card>
-        {ings.map((l, idx) => {
-          const it = (items.data ?? []).find(i => i.id === l.item_id);
+      </View>
+      <Field label={t('expectedPeople')} value={people} onChange={setPeople}
+        keyboard="numeric" placeholder="e.g. 300" />
+      <Text style={components.fieldLabelStyle}>Dishes</Text>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 10 }}>
+        {(recipes.data ?? []).map((r: any) => {
+          const on = dishes.some(d => d.recipe_id === r.id);
           return (
-            <View key={l.key} style={{ marginBottom: 10 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <View style={{ flex: 1 }}>
-                  <Picker value={l.item_id} placeholder="Choose ingredient…"
-                    options={(items.data ?? []).map(i => ({ id: i.id, label: i.name, sub: i.unit_code ?? '' }))}
-                    onSelect={id => setIng(l.key, { item_id: id })} />
-                </View>
-                {ings.length > 1 && (
-                  <TouchableOpacity onPress={() => setIngs(ls => ls.filter(x => x.key !== l.key))} style={{ marginLeft: 6 }}>
-                    <Ionicons name="trash-outline" size={20} color={colors.red} />
-                  </TouchableOpacity>
-                )}
-              </View>
-              <Field label={`Quantity ${it?.unit_code ? `(${it.unit_code})` : ''}`} value={l.qty}
-                onChange={v => setIng(l.key, { qty: v })} keyboard="decimal-pad" placeholder="0" />
-            </View>
+            <Chip key={r.id} label={r.name} active={on} color={colors.primaryDark}
+              onPress={() => toggleRecipe(r.id)} />
           );
         })}
-        <Btn small outline label="+ Add ingredient" icon="add" color={colors.primary}
-          onPress={() => setIngs(ls => [...ls, { key: String(Date.now()), item_id: null, qty: '' }])} />
-      </Card>
-      <Btn label={busy ? 'Saving…' : 'Save Recipe'} icon="checkmark" onPress={save} disabled={busy} />
+      </View>
+      {dishes.map((d, i) => (
+        <Row key={i} style={{ justifyContent: 'space-between', paddingVertical: 3 }}>
+          <Text style={{ color: colors.text, fontWeight: '600' }}>
+            {(recipes.data ?? []).find(r => r.id === d.recipe_id)?.name ?? d.custom_name}
+          </Text>
+          <TouchableOpacity onPress={() => setDishes(ds => ds.filter((_, j) => j !== i))}>
+            <Ionicons name="close-circle" size={18} color={colors.red} />
+          </TouchableOpacity>
+        </Row>
+      ))}
+      <Field label="Or custom dish name" value={custom} onChange={setCustom}
+        placeholder="e.g. Raita, Salad, Kheer" />
+      <Field label={t('notesLbl')} value={notes} onChange={setNotes} multiline
+        placeholder="e.g. extra servings for guests" />
+      <View style={{ flexDirection: 'row' }}>
+        <View style={{ flex: 1, marginRight: 8 }}>
+          <Btn label={t('save')} icon="checkmark" onPress={save} />
+        </View>
+        <View style={{ flex: 1 }}>
+          <Btn outline label={t('cancel')} onPress={onClose} />
+        </View>
+      </View>
+    </Card>
+  );
+}
+
+// ======================================================================
+// Menu Builder — dishes (recipes) CRUD
+// ======================================================================
+function MenuBuilderTab() {
+  const nav = useNavigation<any>();
+  const { t } = useLang();
+  const recipes = useQuery<any[]>(() => listRecipes(), []);
+  return (
+    <Screen>
+      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginBottom: 8 }}>
+        <Btn small label={`+ ${t('newDish')}`} icon="add" onPress={() => nav.navigate('RecipeForm')} />
+      </View>
+      {(recipes.data ?? []).map(r => (
+        <ListRow key={r.id}
+          title={r.name}
+          sub={`${r.meal_type ?? 'any'} · serves ${fmtQty(r.base_servings)} · ${r.name_ur ?? ''}`}
+          icon="restaurant-outline" iconColor={colors.primary}
+          onPress={() => nav.navigate('RecipeForm', { id: r.id })} />
+      ))}
+      {!(recipes.data ?? []).length && !recipes.loading && <Empty text={t('empty')} />}
     </Screen>
   );
 }
 
-// ================= Prepare meal =================
-interface CalcLine {
-  item_id: string; name: string; unit_code?: string; required: number;
-  available: number; unit_cost: number; cost: number; enough: boolean; short_by: number;
-}
-
-export function PrepareMealScreen({ route }: any) {
+export function RecipeFormScreen({ route }: any) {
   const nav = useNavigation<any>();
-  const presetRecipe = route?.params?.recipeId as string | undefined;
-  const presetPlan = route?.params?.planId as string | undefined;
-  const [recipeId, setRecipeId] = useState<string | null>(presetRecipe ?? null);
-  const [servings, setServings] = useState('');
-  const [warehouseId, setWarehouseId] = useState<string | null>(null);
-  const [mealName, setMealName] = useState('');
-  const [mealType, setMealType] = useState('lunch');
-  const [cookName, setCookName] = useState('');
-  const [cookingExpense, setCookingExpense] = useState('');
-  const [calc, setCalc] = useState<any>(null);
+  const editId = route.params?.id as string | undefined;
+  const { t } = useLang();
+  const [f, setF] = useState({ name: '', name_ur: '', meal_type: 'lunch', base_servings: '100', instructions: '', notes: '' });
+  const [ings, setIngs] = useState<{ item_id: string | null; qty: string }[]>([{ item_id: null, qty: '' }]);
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(!editId);
 
-  const recipes = useQuery<any[]>(() => all(`select * from recipes where is_active=1 order by name`), []);
-  const whs = useQuery<any[]>(() => listWarehouses(), []);
-  React.useEffect(() => { if (!warehouseId) defaultWarehouseId().then(id => id && setWarehouseId(id)); }, []);
-  React.useEffect(() => {
-    if (presetRecipe && recipes.data) {
-      const r = recipes.data.find(x => x.id === presetRecipe);
-      if (r && !mealName) { setMealName(r.name); setMealType(r.meal_type ?? 'lunch'); }
-    }
-  }, [recipes.data, presetRecipe]);
+  const items = useQuery<any[]>(() => listItems(), []);
+  const itemMap = new Map((items.data ?? []).map(i => [i.id, i]));
 
-  const doCalc = async () => {
-    setErr('');
-    if (!recipeId) { setErr('Choose a recipe'); return; }
-    if (num(servings) <= 0) { setErr('Enter number of servings'); return; }
-    if (!warehouseId) { setErr('Choose warehouse'); return; }
-    setBusy(true);
-    try {
-      if (getAuthToken()) {
-        try {
-          const res = await api.post('/meals/calculate', {
-            recipe_id: recipeId, servings: num(servings), warehouse_id: warehouseId,
-          });
-          setCalc(res);
-          setBusy(false);
-          return;
-        } catch { /* fall through to local calc */ }
-      }
-      // local recipe math
-      const recipe = await recipeWithItems(recipeId);
-      if (!recipe) { setErr('Recipe not found'); setBusy(false); return; }
-      const scale = num(servings) / num(recipe.base_servings || 1);
-      const lines: CalcLine[] = [];
-      let totalCost = 0;
-      let allOk = true;
-      for (const ing of recipe.ingredients ?? []) {
-        const required = Math.round(num(ing.qty) * scale * 10000) / 10000;
-        const bal = await get<any>(
-          `select qty, avg_cost from stock_balances where item_id=? and warehouse_id=?`,
-          [ing.item_id, warehouseId]);
-        const available = num(bal?.qty);
-        const unitCost = num(bal?.avg_cost);
-        const cost = Math.round(required * unitCost * 100) / 100;
-        totalCost += cost;
-        const enough = available + 1e-9 >= required;
-        if (!enough) allOk = false;
-        lines.push({
-          item_id: ing.item_id, name: ing.item_name ?? ing.item_id,
-          unit_code: ing.unit_code, required, available, unit_cost: unitCost,
-          cost, enough, short_by: enough ? 0 : Math.round((required - available) * 10000) / 10000,
-        });
-      }
-      setCalc({
-        recipe: { id: recipe.id, name: recipe.name },
-        servings: num(servings),
-        ingredients: lines,
-        estimated_cost: Math.round(totalCost * 100) / 100,
-        cost_per_person: Math.round((totalCost / num(servings)) * 100) / 100,
-        all_available: allOk,
+  useQuery(async () => {
+    if (!editId) return null;
+    const r = await get<any>(`select * from recipes where id=?`, [editId]);
+    if (r) {
+      setF({
+        name: r.name ?? '', name_ur: r.name_ur ?? '', meal_type: r.meal_type ?? 'lunch',
+        base_servings: String(r.base_servings ?? 100), instructions: r.instructions ?? '', notes: r.notes ?? '',
       });
-    } catch (e: any) { setErr(e?.message ?? 'Calculation failed'); }
-    finally { setBusy(false); }
-  };
+      const ri = await recipeIngredients(editId);
+      setIngs(ri.length ? ri.map((x: any) => ({ item_id: x.item_id, qty: String(x.qty) })) : [{ item_id: null, qty: '' }]);
+      setLoaded(true);
+    }
+    return null;
+  }, [editId]);
 
-  const confirm = async () => {
-    if (!calc) return;
-    setBusy(true); setErr('');
+  const setIng = (idx: number, patch: any) =>
+    setIngs(ls => ls.map((l, i) => i === idx ? { ...l, ...patch } : l));
+
+  const save = async () => {
+    if (!f.name.trim()) { setErr('Dish name is required'); return; }
+    const ingredients = ings.filter(i => i.item_id && Number(i.qty) > 0)
+      .map(i => ({ item_id: i.item_id!, qty: Number(i.qty) }));
+    if (!ingredients.length) { setErr('Add at least one ingredient'); return; }
     try {
-      const id = randomUUID();
       const payload = {
-        id, name: mealName.trim() || calc.recipe?.name || 'Meal',
-        meal_date: today(), meal_type: mealType,
-        planned_servings: num(servings), recipe_id: recipeId ?? undefined,
-        meal_plan_id: presetPlan ?? undefined,
-        warehouse_id: warehouseId, cook_name: cookName.trim() || undefined,
-        cooking_expense: num(cookingExpense) || 0,
-        ingredients: calc.ingredients.map((i: CalcLine) => ({ item_id: i.item_id, qty: i.required })),
+        name: f.name.trim(), name_ur: f.name_ur || undefined, meal_type: f.meal_type,
+        base_servings: Number(f.base_servings) || 1,
+        instructions: f.instructions || undefined, notes: f.notes || undefined,
+        ingredients,
       };
-      await db.localMealIssue({ ...payload, created_at: new Date().toISOString() });
-      await enqueue('meal.issue', payload);
+      if (editId) await recipeUpdate(editId, payload);
+      else await recipeCreate(payload);
       nav.goBack();
     } catch (e: any) { setErr(e?.message ?? 'Failed'); }
-    finally { setBusy(false); }
   };
 
+  const duplicate = async () => {
+    const r = await get<any>(`select * from recipes where id=?`, [editId]);
+    if (!r) return;
+    const ri = await recipeIngredients(editId!);
+    await recipeCreate({
+      name: `${r.name} (copy)`, name_ur: r.name_ur, meal_type: r.meal_type,
+      base_servings: r.base_servings, instructions: r.instructions, notes: r.notes,
+      ingredients: ri.map((x: any) => ({ item_id: x.item_id, qty: x.qty })),
+    });
+    nav.goBack();
+  };
+
+  const del = () => {
+    Alert.alert('Delete dish?', 'It will be hidden but meal history is preserved.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => { await recipeDelete(editId!); nav.goBack(); } },
+    ]);
+  };
+
+  if (!loaded) return <Screen><Loading /></Screen>;
+
   return (
     <Screen>
-      <Title>Prepare Meal</Title>
-      <Muted>Calculate ingredients needed, then issue stock</Muted>
+      <AppHeader title={editId ? t('edit') : t('newDish')} onBack />
       <Card>
         <ErrorBox text={err} />
-        <Picker label="Recipe *" value={recipeId}
-          options={(recipes.data ?? []).map((r: any) => ({ id: r.id, label: r.name }))}
-          onSelect={id => { setRecipeId(id); setCalc(null); }} placeholder="Choose recipe" />
-        <Field label="Meal name" value={mealName} onChange={setMealName} placeholder="defaults to recipe name" />
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 12 }}>
-          {MEAL_TYPES.map(t => <Chip key={t} label={t[0].toUpperCase() + t.slice(1)} active={mealType === t} onPress={() => setMealType(t)} />)}
+        <Field label={`Dish name *`} value={f.name} onChange={v => setF(p => ({ ...p, name: v }))} placeholder="e.g. Chicken Pulao" />
+        <Field label="Urdu name" value={f.name_ur} onChange={v => setF(p => ({ ...p, name_ur: v }))} placeholder="چکن پلاؤ" />
+        <View style={{ marginBottom: 12 }}>
+          <Text style={components.fieldLabelStyle}>Meal type</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+            {MEAL_TYPES.map(mt => (
+              <Chip key={mt} label={mt[0].toUpperCase() + mt.slice(1)} active={f.meal_type === mt}
+                onPress={() => setF(p => ({ ...p, meal_type: mt }))} />
+            ))}
+          </View>
         </View>
-        <Field label="Servings *" value={servings} onChange={v => { setServings(v); setCalc(null); }} keyboard="numeric" placeholder="e.g. 50" />
-        <Picker label="Warehouse *" value={warehouseId}
-          options={(whs.data ?? []).map((w: any) => ({ id: w.id, label: w.name }))}
-          onSelect={id => { setWarehouseId(id); setCalc(null); }} placeholder="Choose warehouse" />
-        <Field label="Cook name (optional)" value={cookName} onChange={setCookName} />
-        <Field label="Cooking expense Rs. (gas etc.)" value={cookingExpense} onChange={setCookingExpense} keyboard="decimal-pad" />
-        <Btn label={busy && !calc ? 'Calculating…' : 'Calculate Ingredients'} icon="calculator-outline"
-          color={colors.blue} onPress={doCalc} disabled={busy && !calc} />
+        <Field label="Standard number of people" value={f.base_servings}
+          onChange={v => setF(p => ({ ...p, base_servings: v }))} keyboard="numeric" />
       </Card>
 
-      {calc && (
-        <Card>
-          <SectionTitle>Ingredients needed — {calc.servings} servings</SectionTitle>
-          {(calc.ingredients as CalcLine[]).map(l => (
-            <Row key={l.item_id} style={{ justifyContent: 'space-between', paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-              <View style={{ flex: 1 }}>
-                <Text style={{ fontWeight: '700', color: l.enough ? colors.text : colors.red }}>{l.name}</Text>
-                <Muted>
-                  need {fmtQty(l.required)} {l.unit_code ?? ''} · have {fmtQty(l.available)}
-                  {!l.enough ? ` (short ${fmtQty(l.short_by)})` : ''}
-                </Muted>
-              </View>
-              <Text style={{ fontWeight: '700', color: colors.text }}>{money(l.cost)}</Text>
-            </Row>
-          ))}
-          <Row style={{ justifyContent: 'space-between', marginTop: 10 }}>
-            <Muted>Estimated ingredient cost</Muted>
-            <Text style={{ fontWeight: '800', fontSize: 16, color: colors.primaryDark }}>{money(calc.estimated_cost)}</Text>
-          </Row>
-          <Row style={{ justifyContent: 'space-between' }}>
-            <Muted>Cost per person</Muted>
-            <Text style={{ fontWeight: '800', color: colors.blue }}>{money(calc.cost_per_person)}</Text>
-          </Row>
-          {calc.all_available === false && (
-            <View style={{ backgroundColor: colors.orangeBg, borderRadius: 8, padding: 8, marginTop: 8 }}>
-              <Muted style={{ color: colors.orange }}>Some ingredients are short — you can still cook, stock will go negative-warning.</Muted>
-            </View>
-          )}
-          <Btn label={busy ? 'Issuing…' : 'Confirm & Issue Stock'} icon="checkmark-circle"
-            color={colors.primary} onPress={confirm} disabled={busy} />
-        </Card>
-      )}
-    </Screen>
-  );
-}
-
-// ================= History =================
-function HistoryTab() {
-  const nav = useNavigation<any>();
-  const meals = useQuery<any[]>(() =>
-    all(`select m.*, r.name as recipe_name from meals m left join recipes r on r.id=m.recipe_id
-         order by m.meal_date desc, m.created_at desc limit 200`), []);
-  const [completeFor, setCompleteFor] = useState<any | null>(null);
-
-  return (
-    <Screen>
-      {(meals.data ?? []).map(m => {
-        const cpp = m.actual_servings ? num(m.total_cost) / num(m.actual_servings) : null;
+      <SectionTitle>{t('ingredients')}</SectionTitle>
+      {ings.map((ing, idx) => {
+        const it = ing.item_id ? itemMap.get(ing.item_id) : null;
         return (
-          <Card key={m.id}>
-            <Row style={{ justifyContent: 'space-between' }}>
-              <View style={{ flex: 1 }}>
-                <Text style={{ fontWeight: '800', fontSize: 16, color: colors.text }}>{m.name}</Text>
-                <Muted>{fmtDate(m.meal_date)} · {m.meal_type} · {m.planned_servings ?? '—'} planned{m.actual_servings ? ` / ${m.actual_servings} served` : ''}</Muted>
-              </View>
-              <Badge text={m.status?.toUpperCase() ?? 'PLANNED'}
-                color={m.status === 'completed' ? '#fff' : colors.orange}
-                bg={m.status === 'completed' ? colors.primary : colors.orangeBg} />
-            </Row>
-            <Row style={{ justifyContent: 'space-between', marginTop: 8 }}>
-              <Muted>Total cost {money(m.total_cost)}{cpp != null ? ` · ${money(cpp)}/person` : ''}</Muted>
-              {m.status !== 'completed' ? (
-                <Btn small label="Complete" icon="checkmark-done" color={colors.primary}
-                  onPress={() => setCompleteFor(m)} />
-              ) : (
-                <Btn small outline label="Cook Again" icon="repeat" color={colors.blue}
-                  onPress={() => nav.navigate('PrepareMeal', { recipeId: m.recipe_id })} />
-              )}
-            </Row>
+          <Card key={idx}>
+            <Picker label="Ingredient" value={ing.item_id}
+              options={(items.data ?? []).map((i: any) => ({
+                id: i.id, label: i.name, sub: `${fmtQty(i.total_qty)} ${i.unit_code ?? ''} in stock`,
+              }))}
+              onSelect={id => setIng(idx, { item_id: id })} placeholder="Choose stock item" />
+            {it && <Muted>Unit: {it.unit_code ?? ''} · In stock: {fmtQty(it.total_qty)}</Muted>}
+            <Field label={`Quantity for ${fmtQty(Number(f.base_servings) || 1)} people (${it?.unit_code ?? 'unit'})`}
+              value={ing.qty} onChange={v => setIng(idx, { qty: v })} keyboard="decimal-pad" />
+            <Btn small outline label="Remove" icon="close" color={colors.red}
+              onPress={() => setIngs(ls => ls.length > 1 ? ls.filter((_, i) => i !== idx) : ls)} />
           </Card>
         );
       })}
-      {!meals.loading && !(meals.data ?? []).length && <Empty text="No meals cooked yet" />}
-      {completeFor && <CompleteMealModal meal={completeFor} onClose={() => setCompleteFor(null)} />}
+      <Btn outline label={`+ ${t('add')}`} icon="add" color={colors.primary}
+        onPress={() => setIngs(ls => [...ls, { item_id: null, qty: '' }])} />
+
+      <Card>
+        <Field label="Preparation instructions" value={f.instructions}
+          onChange={v => setF(p => ({ ...p, instructions: v }))} multiline />
+        <Field label={t('notesLbl')} value={f.notes} onChange={v => setF(p => ({ ...p, notes: v }))} multiline />
+      </Card>
+      <Btn label={t('save')} icon="checkmark" onPress={save} />
+      {editId && (
+        <View style={{ flexDirection: 'row', marginTop: 8 }}>
+          <View style={{ flex: 1, marginRight: 8 }}>
+            <Btn outline label="Duplicate" icon="copy-outline" color={colors.primaryDark} onPress={duplicate} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Btn outline label={t('delete')} icon="trash-outline" color={colors.red} onPress={del} />
+          </View>
+        </View>
+      )}
     </Screen>
   );
 }
 
-// ================= Complete meal modal =================
-function CompleteMealModal({ meal, onClose }: { meal: any; onClose: () => void }) {
-  const [actual, setActual] = useState(String(meal.planned_servings ?? ''));
-  const [returns, setReturns] = useState<Record<string, string>>({});
-  const [wasteQty, setWasteQty] = useState('');
-  const [wasteCost, setWasteCost] = useState('');
+// ======================================================================
+// Prepare Meal — scale ingredients, check stock, issue
+// ======================================================================
+function PrepareTab() {
+  const { t } = useLang();
+  const nav = useNavigation<any>();
+  const [planId, setPlanId] = useState<string | null>(null);
+  const [recipeIds, setRecipeIds] = useState<string[]>([]);
+  const [servings, setServings] = useState('');
+  const [cookName, setCookName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [qtyEdits, setQtyEdits] = useState<Record<string, string>>({});
+
+  const plans = useQuery<any[]>(() =>
+    all(`select * from meal_plans where status in ('planned','cooking')
+         order by meal_date desc, meal_type limit 50`), []);
+  const recipes = useQuery<any[]>(() => listRecipes(), []);
+
+  const plan = planId ? (plans.data ?? []).find(p => p.id === planId) : null;
+  const planDishList = useQuery<any[]>(() => planId ? planDishes(planId) : Promise.resolve([]), [planId]);
+
+  // effective dish set + servings
+  let dishes: { recipe_id?: string; custom_name?: string; servings?: number }[] = [];
+  let people = Number(servings) || 0;
+  if (plan) {
+    dishes = (planDishList.data ?? []).map((d: any) => ({ recipe_id: d.recipe_id, custom_name: d.custom_name }));
+    people = people || Number(plan.expected_people) || 0;
+  } else {
+    dishes = recipeIds.map(id => ({ recipe_id: id }));
+  }
+
+  const reqs = useQuery<any[]>(() =>
+    dishes.some(d => d.recipe_id) && people > 0
+      ? mealRequirements(dishes, people)
+      : Promise.resolve([]),
+    [JSON.stringify(dishes.map(d => d.recipe_id)), people, planId]);
+
+  const effectiveReqs = (reqs.data ?? []).map(r => ({
+    ...r,
+    finalQty: qtyEdits[r.item_id] !== undefined ? Number(qtyEdits[r.item_id]) : r.required,
+  }));
+  const hasShortage = effectiveReqs.some(r => r.finalQty > r.available + 1e-9);
+  const dishNames = dishes.map(d =>
+    (recipes.data ?? []).find(r => r.id === d.recipe_id)?.name ?? d.custom_name ?? '?').join(', ');
+
+  const confirm = async () => {
+    if (!effectiveReqs.length) { setErr('Select dishes and servings first'); return; }
+    if (hasShortage) { setErr('Some ingredients are insufficient — adjust quantities or receive stock first'); return; }
+    setBusy(true); setErr('');
+    try {
+      const mealDate = plan?.meal_date ?? today();
+      const mealType = plan?.meal_type ?? 'lunch';
+      await mealIssue({
+        meal_plan_id: plan?.id,
+        name: dishNames || 'Meal',
+        meal_date: mealDate, meal_type: mealType,
+        planned_servings: people || undefined,
+        cook_name: cookName || undefined,
+        dishes: dishes.filter(d => d.recipe_id || d.custom_name),
+        ingredients: effectiveReqs.filter(r => r.finalQty > 0)
+          .map(r => ({ item_id: r.item_id, qty: r.finalQty })),
+      });
+      setPlanId(null); setRecipeIds([]); setServings(''); setCookName(''); setQtyEdits({});
+    } catch (e: any) { setErr(e?.message ?? 'Failed'); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Screen>
+      <AppHeader title={t('prepareMeal')} />
+      <Card>
+        <ErrorBox text={err} />
+        <Picker label="From meal plan (optional)" value={planId}
+          options={(plans.data ?? []).map((p: any) => ({
+            id: p.id,
+            label: `${fmtDate(p.meal_date)} ${p.meal_type} — ${p.expected_people ?? '?'} ppl (${p.status})`,
+          }))}
+          onSelect={id => { setPlanId(id === planId ? null : id); setQtyEdits({}); }} placeholder="Ad-hoc meal" />
+        {!plan && (
+          <>
+            <Text style={components.fieldLabelStyle}>Dishes</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 10 }}>
+              {(recipes.data ?? []).map((r: any) => {
+                const on = recipeIds.includes(r.id);
+                return <Chip key={r.id} label={r.name} active={on} color={colors.primaryDark}
+                  onPress={() => { setRecipeIds(ids => on ? ids.filter(x => x !== r.id) : [...ids, r.id]); setQtyEdits({}); }} />;
+              })}
+            </View>
+          </>
+        )}
+        <Field label={t('expectedPeople')} value={servings}
+          onChange={v => { setServings(v); setQtyEdits({}); }}
+          keyboard="numeric" placeholder={plan ? `plan says ${plan.expected_people ?? '?'}` : 'e.g. 100'} />
+        <Field label={t('cookName')} value={cookName} onChange={setCookName} placeholder="optional" />
+      </Card>
+
+      {effectiveReqs.length > 0 && (
+        <>
+          <SectionTitle>{t('ingredients')} — {t('required')} vs {t('available')}</SectionTitle>
+          <Card>
+            {effectiveReqs.map(r => (
+              <View key={r.item_id} style={{ marginBottom: 10 }}>
+                <Row style={{ justifyContent: 'space-between' }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontWeight: '700', color: colors.text }}>{r.name}</Text>
+                    <Muted>
+                      need {fmtQty(r.required)} · have {fmtQty(r.available)} {r.unit_code}
+                      {r.shortage > 0 ? ` · SHORT ${fmtQty(r.shortage)}` : ''}
+                    </Muted>
+                  </View>
+                  <TextInput
+                    style={[s.qtyEdit, (Number(qtyEdits[r.item_id] ?? r.required) > r.available) && { borderColor: colors.red }]}
+                    value={String(qtyEdits[r.item_id] ?? r.required)}
+                    onChangeText={v => setQtyEdits(q => ({ ...q, [r.item_id]: v }))}
+                    keyboardType="decimal-pad" />
+                </Row>
+              </View>
+            ))}
+            {hasShortage && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: colors.redBg,
+                borderRadius: 8, padding: 8, marginBottom: 8 }}>
+                <Ionicons name="warning" size={16} color={colors.red} />
+                <Text style={{ color: colors.red, marginLeft: 6, flex: 1, fontWeight: '600' }}>
+                  {t('insufficient')} — adjust quantities or receive stock first
+                </Text>
+              </View>
+            )}
+            <Btn label={busy ? 'Issuing…' : 'Confirm & Issue Ingredients'} icon="checkmark-circle"
+              color={hasShortage ? colors.muted : colors.primary}
+              onPress={confirm} disabled={busy || hasShortage} />
+          </Card>
+        </>
+      )}
+      {!effectiveReqs.length && people > 0 && reqs.loading && <Loading />}
+    </Screen>
+  );
+}
+
+// ======================================================================
+// Meal History — cooking/completed meals, complete workflow, delete
+// ======================================================================
+function HistoryTab() {
+  const { t } = useLang();
+  const [openMeal, setOpenMeal] = useState<any | null>(null);
+  const meals = useQuery<any[]>(() =>
+    all(`select * from meals order by meal_date desc, created_at desc limit 200`), []);
+
+  return (
+    <Screen>
+      {(meals.data ?? []).map(m => (
+        <ListRow key={m.id}
+          title={m.name}
+          sub={`${fmtDate(m.meal_date)} ${m.meal_type ?? ''} · ${m.planned_servings ?? '?'} planned${m.actual_servings ? ` · ${m.actual_servings} served` : ''}`}
+          icon={m.status === 'completed' ? 'checkmark-circle' : 'flame'}
+          iconColor={m.status === 'completed' ? colors.primary : colors.orange}
+          right={<Badge text={(m.status ?? '').toUpperCase()}
+            color={m.status === 'completed' ? '#fff' : '#fff'}
+            bg={m.status === 'completed' ? colors.primary : colors.orange} />}
+          onPress={() => setOpenMeal(m)} />
+      ))}
+      {!(meals.data ?? []).length && !meals.loading && <Empty text={t('empty')} />}
+      {openMeal && <MealDetailModal meal={openMeal} onClose={() => setOpenMeal(null)} />}
+    </Screen>
+  );
+}
+
+function MealDetailModal({ meal, onClose }: { meal: any; onClose: () => void }) {
+  const { t } = useLang();
+  const [actual, setActual] = useState(meal.actual_servings ? String(meal.actual_servings) : '');
+  const [cook, setCook] = useState(meal.cook_name ?? '');
+  const [notes, setNotes] = useState('');
+  const [returns, setReturns] = useState<Record<string, string>>({});
+  const [waste, setWaste] = useState<Record<string, string>>({});
+  const [err, setErr] = useState('');
 
   const consumptions = useQuery<any[]>(() =>
     all(`select mc.*, i.name as item_name, u.code as unit_code
-         from meal_consumptions mc
-         left join items i on i.id=mc.item_id
-         left join units u on u.id=i.unit_id
-         where mc.meal_id=?`, [meal.id]), [meal.id]);
+         from meal_consumptions mc join items i on i.id=mc.item_id
+         left join units u on u.id=i.unit_id where mc.meal_id=?`, [meal.id]), [meal.id]);
+  const dishes = useQuery<any[]>(() =>
+    all(`select d.*, r.name as recipe_name from meal_dishes d
+         left join recipes r on r.id=d.recipe_id where d.meal_id=?`, [meal.id]), [meal.id]);
+  const mealReturns = useQuery<any[]>(() =>
+    all(`select mr.*, i.name as item_name from meal_returns mr join items i on i.id=mr.item_id
+         where mr.meal_id=?`, [meal.id]), [meal.id]);
 
-  const save = async () => {
-    setBusy(true); setErr('');
+  const cons = consumptions.data ?? [];
+  const isCooking = meal.status === 'cooking';
+
+  const complete = async () => {
     try {
-      const retList = Object.entries(returns)
-        .filter(([, v]) => num(v) > 0)
-        .map(([item_id, v]) => ({ item_id, qty: num(v) }));
-      const payload = {
-        id: meal.id,
-        actual_servings: num(actual) || null,
-        returns: retList,
-        waste_qty: num(wasteQty) || null,
-        waste_cost: num(wasteCost) || null,
-      };
-      await db.localMealComplete(meal.id, payload);
-      await enqueue('meal.complete', { id: meal.id, payload });
+      await mealComplete(meal.id, {
+        actual_servings: Number(actual) || undefined,
+        cook_name: cook || undefined, notes: notes || undefined,
+        returns: Object.entries(returns).filter(([, v]) => Number(v) > 0)
+          .map(([item_id, qty]) => ({ item_id, qty: Number(qty) })),
+        wastage: Object.entries(waste).filter(([, v]) => Number(v) > 0)
+          .map(([item_id, qty]) => ({ item_id, qty: Number(qty), reason: 'meal waste' })),
+      });
       onClose();
     } catch (e: any) { setErr(e?.message ?? 'Failed'); }
-    finally { setBusy(false); }
+  };
+
+  const del = () => {
+    Alert.alert('Delete meal?', 'Stock effects will be reversed.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => { await mealDelete(meal.id); onClose(); } },
+    ]);
   };
 
   return (
     <Modal visible transparent animationType="slide" onRequestClose={onClose}>
-      <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' }}>
-        <View style={{ backgroundColor: colors.bg, borderTopLeftRadius: 22, borderTopRightRadius: 22, maxHeight: '85%', padding: 18, paddingBottom: 34 }}>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <Title size={18}>Complete: {meal.name}</Title>
-            <TouchableOpacity onPress={onClose}><Ionicons name="close" size={26} color={colors.text} /></TouchableOpacity>
+      <View style={s.modalBg}>
+        <View style={s.sheet}>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <Title size={17}>{meal.name}</Title>
+            <TouchableOpacity onPress={onClose}><Ionicons name="close" size={24} color={colors.text} /></TouchableOpacity>
           </View>
-          <Muted>Enter actual servings and any food returned to store</Muted>
+          <Muted>{fmtDate(meal.meal_date)} · {meal.meal_type} · {meal.status}</Muted>
+          {(dishes.data ?? []).length > 0 && (
+            <Muted>Dishes: {(dishes.data ?? []).map((d: any) => d.recipe_name ?? d.custom_name).join(', ')}</Muted>
+          )}
+          <ErrorBox text={err} />
+
+          <SectionTitle>Ingredients used</SectionTitle>
           <Card>
-            <ErrorBox text={err} />
-            <Field label="Actual servings" value={actual} onChange={setActual} keyboard="numeric" />
-            <Field label="Waste quantity (optional)" value={wasteQty} onChange={setWasteQty} keyboard="decimal-pad" />
-            <Field label="Waste cost Rs. (optional)" value={wasteCost} onChange={setWasteCost} keyboard="decimal-pad" />
+            {cons.map(c => {
+              const returnedQty = (mealReturns.data ?? []).filter(r => r.item_id === c.item_id)
+                .reduce((s2, r) => s2 + num(r.qty), 0);
+              const net = num(c.qty) - returnedQty;
+              return (
+                <View key={c.id} style={{ marginBottom: 8 }}>
+                  <Row style={{ justifyContent: 'space-between' }}>
+                    <Text style={{ fontWeight: '700', color: colors.text, flex: 1 }}>{c.item_name}</Text>
+                    <Text style={{ fontWeight: '800', color: colors.text }}>
+                      {fmtQty(net)} {c.unit_code}
+                    </Text>
+                  </Row>
+                  {isCooking && (
+                    <View style={{ flexDirection: 'row', marginTop: 4 }}>
+                      <TextInput style={[s.qtyIn, { flex: 1 }]}
+                        placeholder={`Return unused (${c.unit_code})`}
+                        value={returns[c.item_id] ?? ''}
+                        onChangeText={v => setReturns(r => ({ ...r, [c.item_id]: v }))}
+                        keyboardType="decimal-pad" />
+                      <TextInput style={[s.qtyIn, { flex: 1, marginLeft: 8 }]}
+                        placeholder="Wasted"
+                        value={waste[c.item_id] ?? ''}
+                        onChangeText={v => setWaste(r => ({ ...r, [c.item_id]: v }))}
+                        keyboardType="decimal-pad" />
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+            {!cons.length && <Empty text="No ingredient records" />}
           </Card>
-          <SectionTitle>Returned to store (unused qty)</SectionTitle>
-          <Card>
-            {(consumptions.data ?? []).map(c => (
-              <View key={c.item_id} style={{ marginBottom: 8 }}>
-                <Muted>{c.item_name} — used {fmtQty(c.qty)} {c.unit_code ?? ''}</Muted>
-                <Field label={`Return qty ${c.unit_code ? `(${c.unit_code})` : ''}`}
-                  value={returns[c.item_id] ?? ''}
-                  onChange={v => setReturns(r => ({ ...r, [c.item_id]: v }))}
-                  keyboard="decimal-pad" placeholder="0" />
-              </View>
-            ))}
-            {consumptions.loading && <Loading />}
-          </Card>
-          <Btn label={busy ? 'Saving…' : 'Mark Meal Complete'} icon="checkmark-circle" onPress={save} disabled={busy} />
+
+          {isCooking && (
+            <Card>
+              <Field label={t('expectedPeople') + ' → ' + t('servings')} value={actual}
+                onChange={setActual} keyboard="numeric" placeholder={String(meal.planned_servings ?? '')} />
+              <Field label={t('cookName')} value={cook} onChange={setCook} />
+              <Field label={t('notesLbl')} value={notes} onChange={setNotes} multiline />
+              <Btn label="Complete Meal" icon="checkmark-circle" onPress={complete} />
+            </Card>
+          )}
+          <Btn outline label={t('delete')} icon="trash-outline" color={colors.red} onPress={del} />
         </View>
       </View>
     </Modal>
   );
 }
 
+const components = { fieldLabelStyle: { fontSize: 13, fontWeight: '600', color: colors.text, marginBottom: 5 } as any };
 const s = StyleSheet.create({
-  tabs: { flexDirection: 'row', backgroundColor: colors.card, borderRadius: 12, padding: 4, marginTop: 10, marginBottom: 12 },
+  tabs: { flexDirection: 'row', backgroundColor: colors.card, borderRadius: 12,
+    padding: 4, marginBottom: 10, borderWidth: 1, borderColor: colors.border },
   tab: { flex: 1, paddingVertical: 9, borderRadius: 9, alignItems: 'center' },
   tabOn: { backgroundColor: colors.primary },
-  tabText: { fontWeight: '700', fontSize: 13, color: colors.muted },
+  tabText: { fontSize: 12, fontWeight: '700', color: colors.muted },
+  dateNav: { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
+  dateBtn: { padding: 6 },
+  dateText: { fontSize: 16, fontWeight: '800', color: colors.primaryDark, marginHorizontal: 8 },
+  miniBtn: { width: 30, height: 30, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' },
+  sheet: { backgroundColor: colors.bg, borderTopLeftRadius: 20, borderTopRightRadius: 20,
+    padding: 16, maxHeight: '85%', paddingBottom: 30 },
+  qtyEdit: { borderWidth: 1, borderColor: colors.border, borderRadius: 8,
+    paddingHorizontal: 8, paddingVertical: 6, width: 80, fontSize: 14,
+    backgroundColor: colors.card, color: colors.text, textAlign: 'center' },
+  qtyIn: { borderWidth: 1, borderColor: colors.border, borderRadius: 8,
+    paddingHorizontal: 8, paddingVertical: 7, fontSize: 13,
+    backgroundColor: colors.card, color: colors.text },
 });

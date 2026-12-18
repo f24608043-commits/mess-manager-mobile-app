@@ -1,176 +1,291 @@
-import React, { useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import React from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, ScrollView } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigation } from '@react-navigation/native';
-import { useAuth } from '../auth';
 import { useQuery } from '../hooks';
-import { api, getAuthToken } from '../api';
 import { all, get } from '../db';
-import { colors, money, num, qty as fmtQty, today, todayLabel, greeting, fmtDate, monthKey } from '../theme';
-import { Screen, Card, Row, Muted, Title, SectionTitle, Chip, Stat, ListRow, Empty, Loading, Badge } from '../components';
-import { listItems, stockStatus } from '../catalog';
-import { useSync } from '../sync';
+import { useLang } from '../i18n';
+import { colors, num, qty as fmtQty, greeting, todayLabel, today, fmtDateTime } from '../theme';
+import { Card, Row, Muted, SectionTitle, Badge, Loading, Empty } from '../components';
 
-type Period = 'daily' | 'weekly' | 'monthly';
-
+// ================= Dashboard =================
 export default function HomeScreen() {
   const nav = useNavigation<any>();
-  const { user, org } = useAuth();
-  const sync = useSync();
-  const [period, setPeriod] = useState<Period>('daily');
-  const [dash, setDash] = useState<any>(null);
-  const [dashTried, setDashTried] = useState(false);
+  const { t } = useLang();
+  const d = today();
 
-  const meals = useQuery<any[]>(() =>
-    all(`select m.*, r.name as recipe_name from meals m left join recipes r on r.id=m.recipe_id
-         where m.meal_date = ? order by m.meal_type`, [today()]), []);
-  const lowItems = useQuery<any[]>(async () => {
-    const items = await listItems();
-    const out: any[] = [];
-    for (const i of items) {
-      const st = await stockStatus(i);
-      if (st !== 'ok') out.push({ ...i, status: st });
-    }
-    return out.slice(0, 8);
-  }, []);
-  const localStats = useQuery<any>(async () => {
-    const val = await get<any>(`select coalesce(sum(qty*avg_cost),0) v from stock_balances`);
-    const itemsCount = await get<any>(`select count(*) n from items where is_active=1`);
-    const spend = await get<any>(`select coalesce(sum(amount),0) v from expenses where expense_date like ?`, [`${monthKey()}%`]);
-    const unpaid = await get<any>(`select coalesce(sum(total-amount_paid),0) v from purchases where status in ('unpaid','partial')`);
+  const stats = useQuery<any>(async () => {
+    const total = await get<{ n: number }>(`select count(*) n from items where is_active=1`);
+    const inStock = await get<{ n: number }>(
+      `select count(distinct sb.item_id) n from stock_balances sb
+       join items i on i.id=sb.item_id where i.is_active=1 and sb.qty>0`);
+    const low = await get<{ n: number }>(
+      `select count(*) n from items i where i.is_active=1 and i.min_stock>0
+         and (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id)
+             <= i.min_stock
+         and (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) > 0`);
+    const out = await get<{ n: number }>(
+      `select count(*) n from items i where i.is_active=1
+         and (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) <= 0
+         and exists(select 1 from stock_movements m where m.item_id=i.id)`);
+    const recvToday = await get<{ n: number }>(
+      `select count(distinct item_id) n from stock_movements
+       where type='receive' and substr(occurred_at,1,10)=?`, [d]);
+    const usedToday = await get<{ n: number }>(
+      `select count(distinct item_id) n from stock_movements
+       where type in ('issue','meal_issue','wastage') and substr(occurred_at,1,10)=?`, [d]);
+    const plansToday = await get<{ n: number; servings: number }>(
+      `select count(*) n, coalesce(sum(expected_people),0) servings from meal_plans where meal_date=?`, [d]);
+    const mealsToday = await get<{ n: number; servings: number }>(
+      `select count(*) n, coalesce(sum(coalesce(actual_servings,planned_servings)),0) servings
+       from meals where meal_date=?`, [d]);
+    const completedToday = await get<{ n: number }>(
+      `select count(*) n from meals where meal_date=? and status='completed'`, [d]);
+    const reminders = await get<{ n: number }>(
+      `select count(*) n from notes where reminder_at is not null and done=0 and reminder_at>=?`,
+      [new Date().toISOString()]);
     return {
-      stockValue: num(val?.v), items: num(itemsCount?.n), monthlySpend: num(spend?.v),
-      unpaid: num(unpaid?.v),
+      total: Number(total?.n ?? 0), inStock: Number(inStock?.n ?? 0),
+      low: Number(low?.n ?? 0), out: Number(out?.n ?? 0),
+      recvToday: Number(recvToday?.n ?? 0), usedToday: Number(usedToday?.n ?? 0),
+      plansToday: Number(plansToday?.n ?? 0), planServings: Number(plansToday?.servings ?? 0),
+      mealsToday: Number(mealsToday?.n ?? 0), mealServings: Number(mealsToday?.servings ?? 0),
+      completedToday: Number(completedToday?.n ?? 0),
+      pendingReminders: Number(reminders?.n ?? 0),
     };
   }, []);
 
-  // try online dashboard once per period when online
-  React.useEffect(() => {
-    if (!sync.online) { setDash(null); setDashTried(true); return; }
-    setDashTried(false);
-    api.get(`/dashboard?period=${period}`).then(d => { setDash(d); setDashTried(true); })
-      .catch(() => setDashTried(true));
-  }, [period, sync.online]);
+  const todaysPlans = useQuery<any[]>(() =>
+    all(`select mp.*, (select group_concat(coalesce(r.name,d.custom_name), ' • ')
+          from meal_plan_dishes d left join recipes r on r.id=d.recipe_id
+          where d.plan_id=mp.id) as dishes
+        from meal_plans mp where mp.meal_date=? order by mp.meal_type`, [d]), []);
 
-  const d = dash ?? {};
-  const stats = {
-    stockValue: dash ? num(d.stock_value ?? d.stockValue) : localStats.data?.stockValue ?? 0,
-    mealCost: dash ? num(d.meal_cost ?? d.mealCost ?? d.today_meal_cost) : 0,
-    spend: dash ? num(d.spend ?? d.monthly_spend ?? d.expenses) : localStats.data?.monthlySpend ?? 0,
-    items: dash ? num(d.items ?? d.item_count) : localStats.data?.items ?? 0,
-    low: lowItems.data?.length ?? num(d.low_stock ?? d.low_stock_count),
-    served: dash ? num(d.people_served ?? d.served ?? d.meals_served) : 0,
-    pending: localStats.data?.unpaid ?? num(d.pending_payments ?? d.unpaid),
-  };
+  const lowItems = useQuery<any[]>(() =>
+    all(`select i.*, u.code as unit_code,
+           (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) as qty
+         from items i left join units u on u.id=i.unit_id
+         where i.is_active=1 and i.min_stock>0
+           and (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) <= i.min_stock
+           and (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) > 0
+         order by qty asc limit 8`), []);
 
-  const quick = [
-    { label: 'Receive Stock', icon: 'download-outline' as const, route: 'NewPurchase', color: colors.primary },
-    { label: 'Cook Meal', icon: 'restaurant-outline' as const, route: 'MealsTab', color: colors.blue },
-    { label: 'Issue Stock', icon: 'arrow-up-outline' as const, route: 'Issues', color: colors.orange },
-    { label: 'Add Expense', icon: 'cash-outline' as const, route: 'Expenses', color: colors.red },
+  const outItems = useQuery<any[]>(() =>
+    all(`select i.*, u.code as unit_code,
+           (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) as qty
+         from items i left join units u on u.id=i.unit_id
+         where i.is_active=1
+           and (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) <= 0
+           and exists(select 1 from stock_movements m where m.item_id=i.id)
+         order by i.name limit 8`), []);
+
+  const recentMoves = useQuery<any[]>(() =>
+    all(`select m.*, i.name as item_name, i.name_ur as item_name_ur, u.code as unit_code,
+           w.name as warehouse_name
+         from stock_movements m
+         join items i on i.id=m.item_id
+         left join units u on u.id=i.unit_id
+         left join warehouses w on w.id=m.warehouse_id
+         order by m.occurred_at desc, m.rowid desc limit 12`), []);
+
+  const pinnedNotes = useQuery<any[]>(() =>
+    all(`select * from notes where pinned=1 and done=0 order by created_at desc limit 5`), []);
+
+  const reminders = useQuery<any[]>(() =>
+    all(`select * from notes where reminder_at is not null and done=0
+         and reminder_at >= ? order by reminder_at limit 6`,
+      [new Date(Date.now() - 86400000).toISOString()]), []);
+
+  const s = stats.data;
+  const actions = [
+    { icon: 'download-outline' as const, label: t('receiveStock'), screen: 'ReceiptForm', color: colors.primary },
+    { icon: 'arrow-up-outline' as const, label: t('useStock'), screen: 'IssueForm', color: colors.blue },
+    { icon: 'restaurant-outline' as const, label: t('planMeal'), screen: 'MealsTab', color: colors.orange },
+    { icon: 'create-outline' as const, label: t('addNote'), screen: 'NotesTab', color: colors.primaryDark },
   ];
 
   return (
-    <Screen>
-      {/* header */}
-      <View style={s.header}>
-        <View>
-          <Text style={s.hello}>{greeting()}, {user?.display_name?.split(' ')[0] ?? 'there'}</Text>
-          <Muted style={{ color: 'rgba(255,255,255,0.8)' }}>{todayLabel()}</Muted>
+    <ScrollView style={{ flex: 1, backgroundColor: colors.bg }} contentContainerStyle={{ paddingBottom: 30 }}>
+      <View style={hs.top}>
+        <View style={{ flex: 1 }}>
+          <Text style={hs.appName}>{t('appName')}</Text>
+          <Text style={hs.greet}>{t('greeting')}</Text>
+          <Muted style={{ color: 'rgba(255,255,255,0.75)' }}>{todayLabel()}</Muted>
         </View>
-        <View style={s.orgBadge}>
-          <Ionicons name="business" size={14} color="#fff" />
-          <Text style={s.orgText}>{org?.name ?? 'Mess'}</Text>
-        </View>
-      </View>
-
-      {/* period toggle */}
-      <View style={s.toggle}>
-        {(['daily', 'weekly', 'monthly'] as Period[]).map(p => (
-          <TouchableOpacity key={p} style={[s.tBtn, period === p && s.tBtnOn]} onPress={() => setPeriod(p)}>
-            <Text style={[s.tText, period === p && { color: '#fff' }]}>{p[0].toUpperCase() + p.slice(1)}</Text>
-          </TouchableOpacity>
-        ))}
-      </View>
-
-      {/* stats */}
-      <View style={s.statsWrap}>
-        <Stat label="Stock Value" value={money(stats.stockValue)} icon="cube-outline" onPress={() => nav.navigate('StockTab')} />
-        <Stat label="Meal Cost" value={money(stats.mealCost)} icon="restaurant-outline" color={colors.blue} onPress={() => nav.navigate('MealsTab')} />
-        <Stat label="Spend" value={money(stats.spend)} icon="wallet-outline" color={colors.orange} onPress={() => nav.navigate('Expenses')} />
-        <Stat label="Items" value={String(stats.items)} icon="nutrition-outline" color={colors.primaryDark} onPress={() => nav.navigate('StockTab')} />
-        <Stat label="Low Stock" value={String(stats.low)} icon="warning-outline" color={stats.low ? colors.orange : colors.muted} onPress={() => nav.navigate('StockTab')} />
-        <Stat label="Served" value={String(stats.served)} icon="people-outline" color={colors.blue} onPress={() => nav.navigate('MealsTab')} />
-        <Stat label="Pending Pay" value={money(stats.pending)} icon="card-outline" color={colors.red} onPress={() => nav.navigate('Suppliers')} />
-      </View>
-
-      {/* quick actions */}
-      <SectionTitle>Quick Actions</SectionTitle>
-      <View style={s.quickWrap}>
-        {quick.map(q => (
-          <TouchableOpacity key={q.label} style={s.quick} onPress={() => nav.navigate(q.route)} activeOpacity={0.8}>
-            <View style={[s.quickIcon, { backgroundColor: q.color }]}>
-              <Ionicons name={q.icon} size={24} color="#fff" />
-            </View>
-            <Text style={s.quickText}>{q.label}</Text>
-          </TouchableOpacity>
-        ))}
-      </View>
-
-      {/* today's meals */}
-      <SectionTitle>Today's Meals</SectionTitle>
-      <Card>
-        {meals.loading ? <Loading /> : (meals.data?.length ? meals.data.map((m: any) => (
-          <Row key={m.id} style={{ paddingVertical: 6 }}>
-            <Badge text={(m.meal_type ?? 'meal').toUpperCase()} color={colors.primaryDark} bg={colors.primaryLight} />
-            <View style={{ flex: 1, marginLeft: 10 }}>
-              <Text style={{ fontWeight: '700', color: colors.text }}>{m.name}</Text>
-              <Muted>{m.planned_servings ? `${m.planned_servings} servings` : ''} {m.cook_name ? `· ${m.cook_name}` : ''}</Muted>
-            </View>
-            <Badge
-              text={m.status === 'completed' ? 'Done' : m.status === 'preparing' ? 'Cooking' : 'Planned'}
-              color={m.status === 'completed' ? colors.primary : m.status === 'preparing' ? colors.orange : colors.muted}
-              bg={m.status === 'completed' ? colors.primaryLight : m.status === 'preparing' ? colors.orangeBg : colors.bg} />
-          </Row>
-        )) : <Empty text="No meals planned for today" />)}
-        <TouchableOpacity onPress={() => nav.navigate('MealsTab')} style={{ marginTop: 6 }}>
-          <Text style={{ color: colors.primary, fontWeight: '700', textAlign: 'center' }}>Open Meal Planner →</Text>
+        <TouchableOpacity style={hs.gear} onPress={() => nav.navigate('Settings')}>
+          <Ionicons name="settings" size={22} color="#fff" />
         </TouchableOpacity>
-      </Card>
+      </View>
 
-      {/* stock alerts */}
-      <SectionTitle>Stock Alerts</SectionTitle>
-      <Card>
-        {lowItems.loading ? <Loading /> : (lowItems.data?.length ? lowItems.data.map((i: any) => (
-          <ListRow key={i.id}
-            icon={i.status === 'out' ? 'close-circle' : 'warning'}
-            iconColor={i.status === 'out' ? colors.red : colors.orange}
-            title={i.name}
-            sub={`${fmtQty(i.total_qty)} ${i.unit_code ?? ''} left · min ${fmtQty(i.min_stock)}`}
-            right={<Badge text={i.status === 'out' ? 'OUT' : 'LOW'} color={i.status === 'out' ? '#fff' : colors.orange}
-              bg={i.status === 'out' ? colors.red : colors.orangeBg} />}
-            onPress={() => nav.navigate('ItemDetail', { id: i.id })} />
-        )) : <Empty text="All stock levels OK" />)}
-      </Card>
-    </Screen>
+      {/* Ration overview */}
+      <View style={hs.body}>
+        <Card style={{ alignItems: 'center', paddingVertical: 18 }}>
+          <Text style={hs.ovTitle}>{t('rationOverview')}</Text>
+          {stats.loading ? <Loading /> : (
+            <>
+              <Text style={hs.bigNum}>{s?.inStock ?? 0}<Text style={hs.bigDen}> / {s?.total ?? 0}</Text></Text>
+              <Text style={hs.ovSub}>{t('availableRations')}</Text>
+              <View style={hs.ovRow}>
+                <View style={hs.ovCell}>
+                  <Text style={[hs.ovNum, { color: colors.primary }]}>{s?.recvToday ?? 0}</Text>
+                  <Text style={hs.ovLbl}>{t('receivedToday')}</Text>
+                </View>
+                <View style={hs.ovCell}>
+                  <Text style={[hs.ovNum, { color: colors.blue }]}>{s?.usedToday ?? 0}</Text>
+                  <Text style={hs.ovLbl}>{t('usedToday')}</Text>
+                </View>
+                <View style={hs.ovCell}>
+                  <Text style={[hs.ovNum, { color: colors.orange }]}>{s?.low ?? 0}</Text>
+                  <Text style={hs.ovLbl}>{t('lowStock')}</Text>
+                </View>
+              </View>
+            </>
+          )}
+        </Card>
+
+        {/* Quick actions */}
+        <SectionTitle>{t('quickActions')}</SectionTitle>
+        <View style={hs.qaRow}>
+          {actions.map(a => (
+            <TouchableOpacity key={a.label} style={hs.qa}
+              onPress={() => a.screen === 'MealsTab' ? nav.navigate('MealsTab') : nav.navigate(a.screen)}>
+              <View style={[hs.qaIcon, { backgroundColor: a.color + '18' }]}>
+                <Ionicons name={a.icon} size={26} color={a.color} />
+              </View>
+              <Text style={hs.qaLabel}>{a.label}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+
+        {/* Today's menu */}
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+          <SectionTitle style={{ marginTop: 4, marginBottom: 4 }}>{t('todaysMenu')}</SectionTitle>
+          <TouchableOpacity onPress={() => nav.navigate('Main', { screen: 'MealsTab' })}>
+            <Text style={{ color: colors.primary, fontWeight: '700', fontSize: 13 }}>{t('viewAll')}</Text>
+          </TouchableOpacity>
+        </View>
+        <Card>
+          {(todaysPlans.data ?? []).length ? (todaysPlans.data ?? []).map((p: any) => (
+            <Row key={p.id} style={{ justifyContent: 'space-between', paddingVertical: 6 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontWeight: '700', color: colors.text, textTransform: 'capitalize' }}>
+                  {p.meal_type} — {p.dishes ?? p.notes ?? 'Meal'}
+                </Text>
+                <Muted>{p.expected_people ? `${p.expected_people} ${t('servings')}` : ''} {p.status ? `· ${p.status}` : ''}</Muted>
+              </View>
+              <Badge text={(p.status ?? 'planned').toUpperCase()}
+                color={p.status === 'completed' ? '#fff' : p.status === 'cooking' ? '#fff' : colors.primaryDark}
+                bg={p.status === 'completed' ? colors.primary : p.status === 'cooking' ? colors.orange : colors.primaryLight} />
+            </Row>
+          )) : <Empty text={`No meals planned for ${d}`} />}
+        </Card>
+
+        {/* Low stock */}
+        <SectionTitle>{t('lowStockAlerts')} · {(outItems.data?.length ?? 0) + (lowItems.data?.length ?? 0)}</SectionTitle>
+        <Card>
+          {(outItems.data ?? []).map((i: any) => (
+            <PressRow key={i.id} style={{ justifyContent: 'space-between', paddingVertical: 6 }} onPress={() => nav.navigate('StockTab')}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontWeight: '700', color: colors.text }}>{i.name}</Text>
+                <Muted>{i.category_name ?? ''}</Muted>
+              </View>
+              <Badge text={t('outOfStock')} color="#fff" bg={colors.red} />
+            </PressRow>
+          ))}
+          {(lowItems.data ?? []).map((i: any) => (
+            <PressRow key={i.id} style={{ justifyContent: 'space-between', paddingVertical: 6 }} onPress={() => nav.navigate('StockTab')}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontWeight: '700', color: colors.text }}>{i.name}</Text>
+                <Muted>{fmtQty(i.qty)} {i.unit_code ?? ''} · min {fmtQty(i.min_stock)}</Muted>
+              </View>
+              <Badge text={t('lowStock')} color={colors.orange} bg={colors.orangeBg} />
+            </PressRow>
+          ))}
+          {!(outItems.data ?? []).length && !(lowItems.data ?? []).length && <Empty text="All stock levels OK" />}
+        </Card>
+
+        {/* Recent activity */}
+        <SectionTitle>{t('recentActivity')}</SectionTitle>
+        <Card>
+          {(recentMoves.data ?? []).map((m: any) => {
+            const delta = num(m.qty);
+            const inbound = delta > 0;
+            return (
+              <Row key={m.id} style={{ justifyContent: 'space-between', paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontWeight: '700', fontSize: 13, color: colors.text }}>
+                    {inbound ? '+' : '−'}{fmtQty(Math.abs(delta))} {m.unit_code ?? ''} {m.item_name}
+                  </Text>
+                  <Muted>{m.type.replace(/_/g, ' ')} · {fmtDateTime(m.occurred_at)}{m.warehouse_name ? ` · ${m.warehouse_name}` : ''}</Muted>
+                </View>
+              </Row>
+            );
+          })}
+          {!(recentMoves.data ?? []).length && <Empty text={t('empty')} />}
+        </Card>
+
+        {/* Important notes */}
+        {(pinnedNotes.data ?? []).length > 0 && (
+          <>
+            <SectionTitle>{t('importantNotes')}</SectionTitle>
+            <Card>
+              {(pinnedNotes.data ?? []).map((n: any) => (
+                <Row key={n.id} style={{ paddingVertical: 6 }}>
+                  <Ionicons name="pin" size={16} color={colors.orange} style={{ marginRight: 8 }} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontWeight: '700', color: colors.text }}>{n.title}</Text>
+                    {n.body ? <Muted numberOfLines={1}>{n.body}</Muted> : null}
+                  </View>
+                </Row>
+              ))}
+            </Card>
+          </>
+        )}
+
+        {/* Reminders */}
+        {(reminders.data ?? []).length > 0 && (
+          <>
+            <SectionTitle>{t('reminders')} ({s?.pendingReminders ?? 0})</SectionTitle>
+            <Card>
+              {(reminders.data ?? []).map((n: any) => (
+                <Row key={n.id} style={{ paddingVertical: 6 }}>
+                  <Ionicons name="alarm-outline" size={18} color={colors.blue} style={{ marginRight: 8 }} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontWeight: '700', color: colors.text }}>{n.title}</Text>
+                    <Muted>{fmtDateTime(n.reminder_at)}</Muted>
+                  </View>
+                </Row>
+              ))}
+            </Card>
+          </>
+        )}
+      </View>
+    </ScrollView>
   );
 }
 
-const s = StyleSheet.create({
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
-    backgroundColor: colors.primaryDark, marginHorizontal: -16, marginTop: -16, padding: 20, paddingTop: 24, borderBottomLeftRadius: 24, borderBottomRightRadius: 24, marginBottom: 14 },
-  hello: { fontSize: 20, fontWeight: '800', color: '#fff' },
-  orgBadge: { flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.15)',
-    paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20 },
-  orgText: { color: '#fff', fontWeight: '700', fontSize: 12, marginLeft: 5 },
-  toggle: { flexDirection: 'row', backgroundColor: colors.card, borderRadius: 12, padding: 4, marginBottom: 14 },
-  tBtn: { flex: 1, paddingVertical: 9, borderRadius: 9, alignItems: 'center' },
-  tBtnOn: { backgroundColor: colors.primary },
-  tText: { fontWeight: '700', color: colors.muted, fontSize: 13 },
-  statsWrap: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between' },
-  quickWrap: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', marginBottom: 8 },
-  quick: { width: '48%', backgroundColor: colors.card, borderRadius: 14, padding: 14, marginBottom: 10,
-    alignItems: 'center', shadowColor: '#000', shadowOpacity: 0.05, shadowRadius: 4, elevation: 1 },
-  quickIcon: { width: 48, height: 48, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginBottom: 8 },
-  quickText: { fontWeight: '700', color: colors.text, fontSize: 13, textAlign: 'center' },
+function PressRow({ children, style, onPress }: { children: React.ReactNode; style?: any; onPress?: () => void }) {
+  return <TouchableOpacity style={[{ flexDirection: 'row', alignItems: 'center' }, style]} onPress={onPress}>{children}</TouchableOpacity>;
+}
+
+const hs = StyleSheet.create({
+  top: { backgroundColor: colors.primaryDark, paddingHorizontal: 18, paddingTop: 34, paddingBottom: 56,
+    flexDirection: 'row', alignItems: 'center', borderBottomLeftRadius: 24, borderBottomRightRadius: 24 },
+  appName: { color: '#fff', fontSize: 13, fontWeight: '700', letterSpacing: 0.6, opacity: 0.85 },
+  greet: { color: '#fff', fontSize: 22, fontWeight: '800', marginTop: 2 },
+  gear: { width: 42, height: 42, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.15)',
+    alignItems: 'center', justifyContent: 'center' },
+  body: { marginTop: -34, paddingHorizontal: 14 },
+  ovTitle: { fontSize: 14, fontWeight: '700', color: colors.muted, textTransform: 'uppercase', letterSpacing: 0.5 },
+  bigNum: { fontSize: 44, fontWeight: '800', color: colors.primaryDark, marginTop: 4 },
+  bigDen: { fontSize: 22, fontWeight: '600', color: colors.muted },
+  ovSub: { fontSize: 13, color: colors.muted, marginTop: -4, marginBottom: 10 },
+  ovRow: { flexDirection: 'row', marginTop: 6, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 10, width: '100%' },
+  ovCell: { flex: 1, alignItems: 'center' },
+  ovNum: { fontSize: 20, fontWeight: '800' },
+  ovLbl: { fontSize: 11, color: colors.muted, marginTop: 2 },
+  qaRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 },
+  qa: { flex: 1, alignItems: 'center', marginHorizontal: 4 },
+  qaIcon: { width: 58, height: 58, borderRadius: 16, alignItems: 'center', justifyContent: 'center', marginBottom: 6 },
+  qaLabel: { fontSize: 11, fontWeight: '700', color: colors.text, textAlign: 'center' },
 });

@@ -1,9 +1,9 @@
 // Mess Manager — design tokens & helpers
 export const colors = {
-  primary: '#087A40',
-  primaryDark: '#04552D',
-  primaryLight: '#E7F4EC',
-  bg: '#F6F7F4',
+  primary: '#087344',
+  primaryDark: '#064431',
+  primaryLight: '#E4F2EA',
+  bg: '#F5F8F5',
   card: '#FFFFFF',
   text: '#1B2B21',
   muted: '#6B7B72',

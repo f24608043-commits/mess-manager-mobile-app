@@ -4,6 +4,7 @@ import {
   ActivityIndicator, Modal, FlatList, KeyboardAvoidingView, Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useNavigation } from '@react-navigation/native';
 import { colors, money, num, qty as fmtQty } from './theme';
 
 // ---------- layout ----------
@@ -25,14 +26,14 @@ export function Row({ children, style }: { children: React.ReactNode; style?: an
   return <View style={[{ flexDirection: 'row', alignItems: 'center' }, style]}>{children}</View>;
 }
 export function Spacer({ h = 8 }: { h?: number }) { return <View style={{ height: h }} />; }
-export function Muted({ children, style }: { children: React.ReactNode; style?: any }) {
-  return <Text style={[s.muted, style]}>{children}</Text>;
+export function Muted({ children, style, numberOfLines }: { children: React.ReactNode; style?: any; numberOfLines?: number }) {
+  return <Text style={[s.muted, style]} numberOfLines={numberOfLines}>{children}</Text>;
 }
 export function Title({ children, size = 20 }: { children: React.ReactNode; size?: number }) {
   return <Text style={[s.title, { fontSize: size }]}>{children}</Text>;
 }
-export function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <Text style={s.section}>{children}</Text>;
+export function SectionTitle({ children, style }: { children: React.ReactNode; style?: any }) {
+  return <Text style={[s.section, style]}>{children}</Text>;
 }
 
 // ---------- buttons ----------
@@ -200,6 +201,78 @@ export function Stat({ label, value, icon, color = colors.primary, onPress }: {
     </TouchableOpacity>
   );
 }
+
+// ---------- app header (title + optional back + settings gear) ----------
+export function AppHeader({ title, sub, onBack, right }: {
+  title: string; sub?: string; onBack?: boolean | (() => void); right?: React.ReactNode;
+}) {
+  const nav = useNavigation<any>();
+  const showBack = onBack !== undefined && onBack !== false;
+  const backFn = typeof onBack === 'function' ? onBack : () => nav.goBack();
+  return (
+    <View style={h.wrap}>
+      <View style={h.row}>
+        {showBack ? (
+          <TouchableOpacity onPress={backFn} style={h.iconBtn}>
+            <Ionicons name="arrow-back" size={22} color={colors.text} />
+          </TouchableOpacity>
+        ) : null}
+        <View style={{ flex: 1 }}>
+          <Text style={h.title}>{title}</Text>
+          {sub ? <Text style={h.sub}>{sub}</Text> : null}
+        </View>
+        {right}
+        <TouchableOpacity style={h.iconBtn} onPress={() => nav.navigate('Settings')}>
+          <Ionicons name="settings-outline" size={22} color={colors.text} />
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+const h = StyleSheet.create({
+  wrap: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6 },
+  row: { flexDirection: 'row', alignItems: 'center' },
+  iconBtn: { width: 38, height: 38, borderRadius: 10, alignItems: 'center',
+    justifyContent: 'center', backgroundColor: colors.card, marginRight: 8,
+    borderWidth: 1, borderColor: colors.border },
+  title: { fontSize: 20, fontWeight: '800', color: colors.text },
+  sub: { fontSize: 12, color: colors.muted, marginTop: 1 },
+});
+
+// ---------- confirm dialog ----------
+export function Confirm({ visible, title, message, confirmLabel = 'Delete',
+  onConfirm, onCancel }: {
+  visible: boolean; title: string; message?: string; confirmLabel?: string;
+  onConfirm: () => void; onCancel: () => void;
+}) {
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
+      <View style={cf.bg}>
+        <View style={cf.box}>
+          <Text style={cf.title}>{title}</Text>
+          {message ? <Text style={cf.msg}>{message}</Text> : null}
+          <View style={{ flexDirection: 'row', marginTop: 14 }}>
+            <TouchableOpacity style={[cf.btn, { backgroundColor: colors.border, marginRight: 10 }]}
+              onPress={onCancel}>
+              <Text style={{ color: colors.text, fontWeight: '700' }}>Cancel</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[cf.btn, { backgroundColor: colors.red, flex: 1 }]}
+              onPress={onConfirm}>
+              <Text style={{ color: '#fff', fontWeight: '700' }}>{confirmLabel}</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+const cf = StyleSheet.create({
+  bg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', alignItems: 'center', justifyContent: 'center', padding: 30 },
+  box: { backgroundColor: colors.card, borderRadius: 16, padding: 18, width: '100%', maxWidth: 360 },
+  title: { fontSize: 17, fontWeight: '800', color: colors.text },
+  msg: { fontSize: 14, color: colors.muted, marginTop: 6, lineHeight: 20 },
+  btn: { paddingVertical: 12, paddingHorizontal: 18, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+});
 
 // re-exports for convenience
 export { money, num, fmtQty };

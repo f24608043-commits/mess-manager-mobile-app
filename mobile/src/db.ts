@@ -1,126 +1,328 @@
 import * as SQLite from 'expo-sqlite';
+import { randomUUID } from 'expo-crypto';
 
-// Local SQLite mirror of the server schema (server/migrations/001_init.sql).
-// All ids are TEXT (UUIDs), timestamps/dates TEXT ISO, money/qty REAL, bools INTEGER.
-// recipe_ingredients and sync_queue are local additions (recipe ingredients are
-// fetched via GET /api/recipes since sync/pull does not include them).
+// ============================================================================
+// Masjid Mess Manager — local SQLite schema (offline-first, quantity-based)
+//
+// The database is the single source of truth. There is no server, no sync
+// queue and no financial data. Stock truth lives in `stock_movements`;
+// `stock_balances` is a projection recomputed from movements after every write.
+//
+// Schema versioning uses PRAGMA user_version:
+//   0/1 -> legacy synced schema (items/purchases/meals/... + financial tables)
+//   2    -> offline ration schema (this file)
+// ============================================================================
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT);
 
 CREATE TABLE IF NOT EXISTS categories (
-  id TEXT PRIMARY KEY, org_id TEXT, type TEXT, name TEXT, name_ur TEXT, parent_id TEXT);
+  id TEXT PRIMARY KEY, type TEXT DEFAULT 'item', name TEXT, name_ur TEXT);
 CREATE TABLE IF NOT EXISTS units (
-  id TEXT PRIMARY KEY, org_id TEXT, code TEXT, name TEXT, name_ur TEXT,
-  base_unit TEXT, conversion_factor REAL);
+  id TEXT PRIMARY KEY, code TEXT, name TEXT, name_ur TEXT,
+  base_unit TEXT, conversion_factor REAL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS warehouses (
-  id TEXT PRIMARY KEY, org_id TEXT, name TEXT, name_ur TEXT, type TEXT, is_active INTEGER);
-CREATE TABLE IF NOT EXISTS items (
-  id TEXT PRIMARY KEY, org_id TEXT, name TEXT, name_ur TEXT, category_id TEXT,
-  unit_id TEXT, min_stock REAL DEFAULT 0, storage_location TEXT, warehouse_id TEXT,
-  image_url TEXT, tracks_expiry INTEGER DEFAULT 0, is_active INTEGER DEFAULT 1,
-  created_at TEXT);
-CREATE TABLE IF NOT EXISTS suppliers (
-  id TEXT PRIMARY KEY, org_id TEXT, name TEXT, phone TEXT, address TEXT,
-  notes TEXT, is_active INTEGER DEFAULT 1, created_at TEXT);
+  id TEXT PRIMARY KEY, name TEXT, name_ur TEXT, is_active INTEGER DEFAULT 1);
 
+CREATE TABLE IF NOT EXISTS items (
+  id TEXT PRIMARY KEY, name TEXT, name_ur TEXT, category_id TEXT,
+  unit_id TEXT, min_stock REAL DEFAULT 0, preferred_stock REAL DEFAULT 0,
+  storage_location TEXT, expiry_date TEXT, notes TEXT,
+  pack_factor REAL DEFAULT 1, pack_label TEXT,
+  image_uri TEXT, is_active INTEGER DEFAULT 1, created_at TEXT);
+
+-- stock_balances.qty is the only balance kept (no costs)
 CREATE TABLE IF NOT EXISTS stock_balances (
   item_id TEXT NOT NULL, warehouse_id TEXT NOT NULL,
-  qty REAL DEFAULT 0, avg_cost REAL DEFAULT 0, updated_at TEXT,
+  qty REAL DEFAULT 0, updated_at TEXT,
   PRIMARY KEY (item_id, warehouse_id));
+
+-- the ledger: every quantity change is one row
 CREATE TABLE IF NOT EXISTS stock_movements (
-  id TEXT PRIMARY KEY, org_id TEXT, item_id TEXT, warehouse_id TEXT, type TEXT,
-  qty REAL, unit_cost REAL, ref_type TEXT, ref_id TEXT, note TEXT,
-  user_id TEXT, occurred_at TEXT, created_at TEXT);
+  id TEXT PRIMARY KEY, item_id TEXT, warehouse_id TEXT, type TEXT,
+  qty REAL, ref_type TEXT, ref_id TEXT, note TEXT,
+  occurred_at TEXT, created_at TEXT);
 CREATE INDEX IF NOT EXISTS sm_item_idx ON stock_movements(item_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS sm_ref_idx ON stock_movements(ref_type, ref_id);
+CREATE INDEX IF NOT EXISTS sm_date_idx ON stock_movements(occurred_at DESC);
 
-CREATE TABLE IF NOT EXISTS purchases (
-  id TEXT PRIMARY KEY, org_id TEXT, invoice_no TEXT, supplier_id TEXT,
-  purchase_date TEXT, subtotal REAL, transport REAL, discount REAL, total REAL,
-  amount_paid REAL, status TEXT, notes TEXT, receipt_url TEXT,
-  idempotency_key TEXT, created_by TEXT, created_at TEXT);
-CREATE TABLE IF NOT EXISTS purchase_items (
-  id TEXT PRIMARY KEY, purchase_id TEXT, item_id TEXT, qty REAL, unit_id TEXT,
-  unit_price REAL, total REAL, batch_id TEXT);
-CREATE INDEX IF NOT EXISTS pi_purchase_idx ON purchase_items(purchase_id);
-CREATE TABLE IF NOT EXISTS supplier_payments (
-  id TEXT PRIMARY KEY, org_id TEXT, supplier_id TEXT, purchase_id TEXT,
-  amount REAL, method TEXT, paid_at TEXT, note TEXT, idempotency_key TEXT,
-  created_by TEXT, created_at TEXT);
+-- incoming stock (replaces the old purchases module — no prices)
+CREATE TABLE IF NOT EXISTS receipts (
+  id TEXT PRIMARY KEY, receipt_no TEXT, received_from TEXT, receipt_type TEXT,
+  received_at TEXT, notes TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS receipt_items (
+  id TEXT PRIMARY KEY, receipt_id TEXT, item_id TEXT, qty REAL);
+CREATE INDEX IF NOT EXISTS ri_receipt_idx ON receipt_items(receipt_id);
 
+-- manual stock usage (replaces stock_issues)
+CREATE TABLE IF NOT EXISTS stock_issues (
+  id TEXT PRIMARY KEY, warehouse_id TEXT, purpose TEXT, issued_to TEXT,
+  issued_by TEXT, issued_at TEXT, note TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS stock_issue_items (
+  id TEXT PRIMARY KEY, issue_id TEXT, item_id TEXT, qty REAL);
+CREATE INDEX IF NOT EXISTS sii_issue_idx ON stock_issue_items(issue_id);
+
+CREATE TABLE IF NOT EXISTS wastage (
+  id TEXT PRIMARY KEY, item_id TEXT, warehouse_id TEXT, qty REAL,
+  reason TEXT, wastage_date TEXT, created_at TEXT);
+
+CREATE TABLE IF NOT EXISTS stock_adjustments (
+  id TEXT PRIMARY KEY, item_id TEXT, warehouse_id TEXT,
+  system_qty REAL, actual_qty REAL, difference REAL, reason TEXT,
+  created_at TEXT);
+
+CREATE TABLE IF NOT EXISTS stock_transfers (
+  id TEXT PRIMARY KEY, item_id TEXT, from_warehouse_id TEXT,
+  to_warehouse_id TEXT, qty REAL, note TEXT, created_at TEXT,
+  completed_at TEXT);
+
+-- dishes (menu builder) — a recipe is a named set of ingredient quantities
+-- scaled to base_servings people
 CREATE TABLE IF NOT EXISTS recipes (
-  id TEXT PRIMARY KEY, org_id TEXT, name TEXT, name_ur TEXT, meal_type TEXT,
-  base_servings REAL DEFAULT 1, notes TEXT, is_active INTEGER DEFAULT 1);
+  id TEXT PRIMARY KEY, name TEXT, name_ur TEXT, meal_type TEXT,
+  base_servings REAL DEFAULT 1, instructions TEXT, notes TEXT,
+  image_uri TEXT, is_active INTEGER DEFAULT 1, created_at TEXT);
 CREATE TABLE IF NOT EXISTS recipe_ingredients (
   id TEXT PRIMARY KEY, recipe_id TEXT, item_id TEXT, qty REAL);
-CREATE INDEX IF NOT EXISTS ri_recipe_idx ON recipe_ingredients(recipe_id);
+CREATE INDEX IF NOT EXISTS rci_recipe_idx ON recipe_ingredients(recipe_id);
+
+-- meal plans: one row per date+meal_type, dishes stored in meal_plan_dishes
 CREATE TABLE IF NOT EXISTS meal_plans (
-  id TEXT PRIMARY KEY, org_id TEXT, recipe_id TEXT, custom_name TEXT,
-  meal_date TEXT, meal_type TEXT, planned_servings INTEGER, status TEXT,
-  warehouse_id TEXT, created_by TEXT, created_at TEXT);
+  id TEXT PRIMARY KEY, meal_date TEXT, meal_type TEXT, expected_people INTEGER,
+  notes TEXT, status TEXT DEFAULT 'planned', created_at TEXT);
+CREATE TABLE IF NOT EXISTS meal_plan_dishes (
+  id TEXT PRIMARY KEY, plan_id TEXT, recipe_id TEXT, custom_name TEXT,
+  sort_order INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS mpd_plan_idx ON meal_plan_dishes(plan_id);
+
+-- prepared meals (snapshot of what was actually cooked)
 CREATE TABLE IF NOT EXISTS meals (
-  id TEXT PRIMARY KEY, org_id TEXT, meal_plan_id TEXT, recipe_id TEXT, name TEXT,
-  meal_date TEXT, meal_type TEXT, planned_servings INTEGER, actual_servings INTEGER,
-  status TEXT, cook_name TEXT, warehouse_id TEXT, cooking_expense REAL,
-  ingredient_cost REAL, total_cost REAL, waste_qty REAL, waste_cost REAL,
-  idempotency_key TEXT, created_by TEXT, completed_by TEXT, completed_at TEXT,
-  created_at TEXT);
+  id TEXT PRIMARY KEY, meal_plan_id TEXT, name TEXT,
+  meal_date TEXT, meal_type TEXT, planned_servings INTEGER,
+  actual_servings INTEGER, status TEXT, cook_name TEXT,
+  notes TEXT, created_at TEXT, completed_at TEXT);
+CREATE TABLE IF NOT EXISTS meal_dishes (
+  id TEXT PRIMARY KEY, meal_id TEXT, recipe_id TEXT, custom_name TEXT,
+  sort_order INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS meal_consumptions (
-  id TEXT PRIMARY KEY, meal_id TEXT, item_id TEXT, qty REAL, unit_cost REAL,
-  stock_movement_id TEXT);
+  id TEXT PRIMARY KEY, meal_id TEXT, item_id TEXT, qty REAL);
 CREATE TABLE IF NOT EXISTS meal_returns (
-  id TEXT PRIMARY KEY, meal_id TEXT, item_id TEXT, qty REAL, unit_cost REAL,
-  stock_movement_id TEXT);
+  id TEXT PRIMARY KEY, meal_id TEXT, item_id TEXT, qty REAL);
 
-CREATE TABLE IF NOT EXISTS stock_issues (
-  id TEXT PRIMARY KEY, org_id TEXT, warehouse_id TEXT, purpose TEXT, recipient TEXT,
-  issued_by TEXT, issued_at TEXT, note TEXT, idempotency_key TEXT, created_at TEXT);
-CREATE TABLE IF NOT EXISTS stock_issue_items (
-  id TEXT PRIMARY KEY, issue_id TEXT, item_id TEXT, qty REAL, stock_movement_id TEXT);
-CREATE TABLE IF NOT EXISTS wastage (
-  id TEXT PRIMARY KEY, org_id TEXT, item_id TEXT, warehouse_id TEXT, qty REAL,
-  reason TEXT, wastage_date TEXT, unit_cost REAL, value REAL,
-  stock_movement_id TEXT, idempotency_key TEXT, created_by TEXT, created_at TEXT);
-CREATE TABLE IF NOT EXISTS stock_adjustments (
-  id TEXT PRIMARY KEY, org_id TEXT, item_id TEXT, warehouse_id TEXT,
-  system_qty REAL, actual_qty REAL, difference REAL, reason TEXT, status TEXT,
-  requested_by TEXT, approved_by TEXT, decided_at TEXT, stock_movement_id TEXT,
-  idempotency_key TEXT, created_at TEXT);
-CREATE TABLE IF NOT EXISTS stock_transfers (
-  id TEXT PRIMARY KEY, org_id TEXT, item_id TEXT, from_warehouse_id TEXT,
-  to_warehouse_id TEXT, qty REAL, status TEXT, note TEXT, requested_by TEXT,
-  approved_by TEXT, idempotency_key TEXT, created_at TEXT, completed_at TEXT);
-CREATE TABLE IF NOT EXISTS expenses (
-  id TEXT PRIMARY KEY, org_id TEXT, category_id TEXT, amount REAL,
-  expense_date TEXT, method TEXT, description TEXT, receipt_url TEXT,
-  idempotency_key TEXT, created_by TEXT, created_at TEXT);
-CREATE TABLE IF NOT EXISTS budgets (
-  id TEXT PRIMARY KEY, org_id TEXT, month TEXT, amount REAL);
-CREATE TABLE IF NOT EXISTS notifications (
-  id TEXT PRIMARY KEY, org_id TEXT, user_id TEXT, type TEXT, title TEXT,
-  body TEXT, read INTEGER DEFAULT 0, created_at TEXT);
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY, org_id TEXT, username TEXT, email TEXT,
-  password_hash TEXT, display_name TEXT, role TEXT, pin_hash TEXT,
-  is_active INTEGER DEFAULT 1, created_at TEXT);
-
--- local-only: pending ops waiting to be pushed to /api/sync/push
-CREATE TABLE IF NOT EXISTS sync_queue (
-  key TEXT PRIMARY KEY, op TEXT NOT NULL, payload_json TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER DEFAULT 0,
-  last_error TEXT, created_at TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS sq_status_idx ON sync_queue(status);
+-- notes & reminders (the Notes tab / mess diary)
+CREATE TABLE IF NOT EXISTS notes (
+  id TEXT PRIMARY KEY, title TEXT, body TEXT, category TEXT,
+  priority TEXT DEFAULT 'normal', pinned INTEGER DEFAULT 0, done INTEGER DEFAULT 0,
+  item_id TEXT, ref_type TEXT, ref_id TEXT,
+  reminder_at TEXT, photo_uri TEXT,
+  created_at TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS notes_created_idx ON notes(created_at DESC);
 `;
 
+// Columns added to legacy tables (CREATE IF NOT EXISTS won't alter them).
+const ALTER_ITEMS = [
+  'ALTER TABLE items ADD COLUMN preferred_stock REAL DEFAULT 0',
+  'ALTER TABLE items ADD COLUMN expiry_date TEXT',
+  'ALTER TABLE items ADD COLUMN notes TEXT',
+  'ALTER TABLE items ADD COLUMN pack_factor REAL DEFAULT 1',
+  'ALTER TABLE items ADD COLUMN pack_label TEXT',
+  'ALTER TABLE items ADD COLUMN image_uri TEXT',
+  'ALTER TABLE wastage ADD COLUMN meal_id TEXT',
+  'ALTER TABLE meal_plans ADD COLUMN expected_people INTEGER',
+  'ALTER TABLE meal_plans ADD COLUMN notes TEXT',
+  'ALTER TABLE meals ADD COLUMN notes TEXT',
+  'ALTER TABLE stock_issues ADD COLUMN issued_to TEXT',
+  'ALTER TABLE recipes ADD COLUMN instructions TEXT',
+  'ALTER TABLE recipes ADD COLUMN image_uri TEXT',
+  'ALTER TABLE recipes ADD COLUMN created_at TEXT',
+];
+// Legacy tables whose columns must be dropped (financial data).
+const DROP_TABLES = [
+  'supplier_payments', 'expenses', 'budgets', 'users', 'notifications',
+  'sync_queue', 'suppliers', 'purchase_items', 'purchases',
+];
+// Legacy columns to drop where supported (SQLite >= 3.35).
+const DROP_COLUMNS: [string, string][] = [
+  ['stock_balances', 'avg_cost'],
+  ['stock_movements', 'unit_cost'],
+  ['meals', 'cooking_expense'], ['meals', 'ingredient_cost'],
+  ['meals', 'total_cost'], ['meals', 'waste_cost'], ['meals', 'waste_qty'],
+  ['meal_consumptions', 'unit_cost'], ['meal_returns', 'unit_cost'],
+  ['wastage', 'unit_cost'], ['wastage', 'value'],
+];
+
 let db: SQLite.SQLiteDatabase | null = null;
+
+async function tryExec(sql: string) {
+  try { await db!.execAsync(sql); } catch { /* column/table already gone or unsupported */ }
+}
 
 export async function initDb(): Promise<SQLite.SQLiteDatabase> {
   if (db) return db;
   db = await SQLite.openDatabaseAsync('mess_manager.db');
   await db.execAsync('PRAGMA journal_mode = WAL;');
+  const ver = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  const version = Number(ver?.user_version ?? 0);
+
+  // 1. ensure every table exists (idempotent)
   await db.execAsync(SCHEMA);
+  // 2. ensure new item columns exist on legacy installs
+  for (const sql of ALTER_ITEMS) await tryExec(sql);
+  // 3. idempotent fixups for columns renamed since the legacy schema
+  await legacyFixups();
+
+  if (version < 2) {
+    await migrateV1toV2();
+    await db.execAsync('PRAGMA user_version = 2');
+  }
+  await seedDefaultsIfEmpty();
   return db;
 }
+
+// Idempotent repairs for databases created by the legacy synced schema.
+// Safe to run on every startup — every step is a no-op once applied.
+async function legacyFixups() {
+  const d = db!;
+  await tryExec(`update stock_movements set type='receive' where type='purchase_receive'`);
+  await tryExec(`update stock_movements set type='issue' where type='manual_issue'`);
+  await tryExec(`update stock_movements set type='meal_return' where type='return'`);
+  await tryExec(`update meal_plans set expected_people=planned_servings where expected_people is null`);
+  await tryExec(`update stock_issues set issued_to=recipient where issued_to is null`);
+  await tryExec(`update recipes set created_at=datetime('now') where created_at is null`);
+  // recipe_ingredients gained an id PK — rebuild it preserving rows
+  const riCols = await d.getAllAsync<{ name: string }>(`PRAGMA table_info(recipe_ingredients)`);
+  if (riCols.length && !riCols.some(c => c.name === 'id')) {
+    await tryExec(`alter table recipe_ingredients rename to recipe_ingredients_old`);
+    await d.execAsync(
+      `CREATE TABLE recipe_ingredients (
+         id TEXT PRIMARY KEY, recipe_id TEXT, item_id TEXT, qty REAL);
+       CREATE INDEX IF NOT EXISTS rci_recipe_idx ON recipe_ingredients(recipe_id);`);
+    await tryExec(
+      `insert into recipe_ingredients(id,recipe_id,item_id,qty)
+       select lower(hex(randomblob(16))), recipe_id, item_id, qty from recipe_ingredients_old`);
+    await tryExec(`drop table recipe_ingredients_old`);
+  }
+}
+
+// ---------- migration: legacy synced schema -> offline ration schema ----------
+async function migrateV1toV2() {
+  const d = db!;
+  // receipts <- purchases (quantities preserved, money ignored)
+  const hasPurchases = await d.getFirstAsync<{ n: number }>(
+    `select count(*) n from sqlite_master where type='table' and name='purchases'`);
+  const oldCols = hasPurchases
+    ? await d.getAllAsync<{ name: string }>(`PRAGMA table_info(purchases)`)
+    : [];
+  const colNames = new Set(oldCols.map(c => c.name));
+  if (colNames.has('id')) {
+    const purRows = await d.getAllAsync<any>('select * from purchases');
+    const supName = new Map<string, string>();
+    const hasSup = await d.getFirstAsync<{ n: number }>(
+      `select count(*) n from sqlite_master where type='table' and name='suppliers'`);
+    if (hasSup) {
+      for (const s of await d.getAllAsync<any>('select id,name from suppliers')) supName.set(s.id, s.name);
+    }
+    for (const p of purRows) {
+      const from = (p.supplier_id && supName.get(p.supplier_id)) || p.invoice_no || 'Market';
+      const rtype = /donat/i.test(String(p.notes ?? '') + String(p.invoice_no ?? '')) ? 'donation' : 'market';
+      await d.runAsync(
+        `insert or ignore into receipts(id,receipt_no,received_from,receipt_type,received_at,notes,created_at)
+         values(?,?,?,?,?,?,?)`,
+        [p.id, p.invoice_no ?? null, from, rtype,
+         p.purchase_date ?? p.created_at ?? new Date().toISOString(),
+         p.notes ?? null, p.created_at ?? new Date().toISOString()]);
+      const items = await d.getAllAsync<any>(
+        `select * from purchase_items where purchase_id=?`, [p.id]).catch(() => [] as any[]);
+      for (const it of items) {
+        await d.runAsync(
+          `insert or ignore into receipt_items(id,receipt_id,item_id,qty) values(?,?,?,?)`,
+          [`${p.id}:${it.item_id}`, p.id, it.item_id, Number(it.qty) || 0]);
+      }
+    }
+  }
+  // meal_plan_dishes <- meal_plans.recipe_id / custom_name
+  const plans = await d.getAllAsync<any>(`select * from meal_plans`).catch(() => [] as any[]);
+  for (const p of plans) {
+    if (p.recipe_id || p.custom_name) {
+      await d.runAsync(
+        `insert or ignore into meal_plan_dishes(id,plan_id,recipe_id,custom_name,sort_order) values(?,?,?,?,0)`,
+        [`${p.id}:d0`, p.id, p.recipe_id ?? null, p.custom_name ?? null]);
+    }
+    // multi-dish snapshot for prepared meals
+    const meals = await d.getAllAsync<any>(`select * from meals where meal_plan_id=?`, [p.id])
+      .catch(() => [] as any[]);
+    for (const m of meals) {
+      if (m.recipe_id || m.name) {
+        await d.runAsync(
+          `insert or ignore into meal_dishes(id,meal_id,recipe_id,custom_name,sort_order) values(?,?,?,?,0)`,
+          [`${m.id}:d0`, m.id, m.recipe_id ?? null, m.custom_name ?? m.name ?? null]);
+      }
+    }
+  }
+  // remove financial tables & cost columns
+  for (const t of DROP_TABLES) await tryExec(`DROP TABLE IF EXISTS ${t}`);
+  for (const [t, c] of DROP_COLUMNS) await tryExec(`ALTER TABLE ${t} DROP COLUMN ${c}`);
+  // strip supplier/payments leftovers inside receipts
+  await tryExec(`update items set is_active=1 where is_active is null`);
+}
+
+// ---------- default seed data (only when tables are empty) ----------
+async function seedDefaultsIfEmpty() {
+  const d = db!;
+  const anyCat = await d.getFirstAsync<{ n: number }>(`select count(*) n from categories`);
+  if (!anyCat?.n) {
+    const itemCats: [string, string, string?][] = [
+      ['cat-grains', 'Grains', 'اناج'], ['cat-pulses', 'Pulses', 'دال'],
+      ['cat-veg', 'Vegetables', 'سبزیاں'], ['cat-meat', 'Meat', 'گوشت'],
+      ['cat-oil', 'Oil & Ghee', 'تیل اور گھی'], ['cat-dairy', 'Dairy', 'دودھ'],
+      ['cat-spices', 'Spices', 'مصالحے'], ['cat-grocery', 'Groceries', 'راشن'],
+      ['cat-breakfast', 'Breakfast Items', 'ناشتہ'], ['cat-bev', 'Beverages', 'مشروبات'],
+      ['cat-other', 'Other', 'دیگر'],
+    ];
+    for (const [id, name, name_ur] of itemCats) {
+      await d.runAsync(`insert or ignore into categories(id,type,name,name_ur) values(?,?,?,?)`,
+        [id, 'item', name, name_ur ?? null]);
+    }
+    const noteCats: [string, string][] = [
+      ['ncat-general', 'General'], ['ncat-stock', 'Ration Stock'],
+      ['ncat-meal', 'Meal Preparation'], ['ncat-donation', 'Donation'],
+      ['ncat-kitchen', 'Kitchen'], ['ncat-maint', 'Maintenance'],
+      ['ncat-important', 'Important'], ['ncat-other', 'Other'],
+    ];
+    for (const [id, name] of noteCats) {
+      await d.runAsync(`insert or ignore into categories(id,type,name,name_ur) values(?,?,?,?)`,
+        [id, 'note', name, null]);
+    }
+  }
+  const anyUnit = await d.getFirstAsync<{ n: number }>(`select count(*) n from units`);
+  if (!anyUnit?.n) {
+    const units: [string, string, string, string?][] = [
+      ['u-kg', 'kg', 'Kilogram', 'کلوگرام'], ['u-g', 'g', 'Gram', 'گرام'],
+      ['u-l', 'l', 'Litre', 'لیٹر'], ['u-ml', 'ml', 'Millilitre', 'ملی لیٹر'],
+      ['u-pc', 'pc', 'Piece', 'عدد'], ['u-pkt', 'pkt', 'Packet', 'پیکٹ'],
+      ['u-bag', 'bag', 'Bag', 'بوری'], ['u-ctn', 'ctn', 'Carton', 'کارتن'],
+      ['u-doz', 'doz', 'Dozen', 'درجن'],
+    ];
+    for (const [id, code, name, name_ur] of units) {
+      await d.runAsync(`insert or ignore into units(id,code,name,name_ur,base_unit,conversion_factor) values(?,?,?,?,?,1)`,
+        [id, code, name, name_ur ?? null, code]);
+    }
+  }
+  const anyWh = await d.getFirstAsync<{ n: number }>(`select count(*) n from warehouses`);
+  if (!anyWh?.n) {
+    await d.runAsync(`insert or ignore into warehouses(id,name,name_ur,is_active) values('wh-main','Main Store','مرکزی گودام',1)`);
+  }
+  const defaults: [string, string][] = [
+    ['mess_name', 'Demo Central Mess'], ['mess_name_ur', ''],
+    ['language', 'en'], ['default_people', '100'],
+    ['pin_hash', ''], ['last_backup_at', ''],
+  ];
+  for (const [k, v] of defaults) {
+    await d.runAsync(`insert or ignore into app_settings(key,value) values(?,?)`, [k, v]);
+  }
+}
+
 export function getDb(): SQLite.SQLiteDatabase {
   if (!db) throw new Error('db_not_initialized');
   return db;
@@ -130,14 +332,29 @@ export async function exec(sql: string, params: any[] = []) {
   return getDb().runAsync(sql, params);
 }
 export async function all<T = any>(sql: string, params: any[] = []): Promise<T[]> {
-  const r = await getDb().getAllAsync<T>(sql, params);
-  return r as T[];
+  return getDb().getAllAsync<T>(sql, params) as Promise<T[]>;
 }
 export async function get<T = any>(sql: string, params: any[] = []): Promise<T | null> {
   return getDb().getFirstAsync<T>(sql, params);
 }
 
-// ---------- change notifications (UI refresh after local writes / sync) ----------
+/** Run multiple writes atomically; rolls back on error.
+ *  Uses execAsync BEGIN/COMMIT — withExclusiveTransactionAsync deadlocks when
+ *  the callback issues further queries on the same connection. */
+export async function tx<T>(fn: () => Promise<T>): Promise<T> {
+  const d = getDb();
+  await d.execAsync('BEGIN IMMEDIATE');
+  try {
+    const r = await fn();
+    await d.execAsync('COMMIT');
+    return r;
+  } catch (e) {
+    await d.execAsync('ROLLBACK').catch(() => {});
+    throw e;
+  }
+}
+
+// ---------- change notifications (UI refresh after writes) ----------
 const changeListeners = new Set<() => void>();
 export function onDbChange(l: () => void): () => void {
   changeListeners.add(l);
@@ -147,465 +364,724 @@ export function notifyDbChange() {
   changeListeners.forEach(l => { try { l(); } catch {} });
 }
 
-// ---------- meta ----------
-export async function metaGet(key: string): Promise<string | null> {
-  const r = await get<{ value: string }>('select value from meta where key=?', [key]);
-  return r?.value ?? null;
+// ---------- settings ----------
+export async function settingGet(key: string): Promise<string> {
+  const r = await get<{ value: string }>('select value from app_settings where key=?', [key]);
+  return r?.value ?? '';
 }
-export async function metaSet(key: string, value: string) {
-  await exec('insert or replace into meta(key,value) values(?,?)', [key, value]);
-}
-
-// ---------- sync pull upserts ----------
-
-// Tables pulled from /api/sync/pull -> local table name (same names).
-export const PULL_TABLES = [
-  'items', 'categories', 'units', 'warehouses', 'suppliers', 'recipes',
-  'stock_balances', 'stock_movements', 'purchases', 'purchase_items',
-  'supplier_payments', 'meals', 'meal_consumptions', 'meal_returns',
-  'stock_issues', 'stock_issue_items', 'wastage', 'stock_adjustments',
-  'stock_transfers', 'expenses', 'budgets', 'meal_plans', 'users', 'notifications',
-] as const;
-
-const tableColsCache = new Map<string, Set<string>>();
-async function tableCols(table: string): Promise<Set<string>> {
-  let cols = tableColsCache.get(table);
-  if (!cols) {
-    const info = await getDb().getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
-    cols = new Set(info.map(c => c.name));
-    tableColsCache.set(table, cols);
-  }
-  return cols;
+export async function settingSet(key: string, value: string) {
+  await exec('insert or replace into app_settings(key,value) values(?,?)', [key, String(value)]);
 }
 
-/** Insert or replace rows pulled from the server. Rows are plain objects. */
-export async function upsertRows(table: string, rows: any[]) {
-  if (!rows?.length) return;
-  const cols = await tableCols(table);
-  for (const row of rows) {
-    const keys = Object.keys(row).filter(k => cols.has(k));
-    if (!keys.length) continue;
-    const sql = `insert or replace into ${table}(${keys.join(',')}) values(${keys.map(() => '?').join(',')})`;
-    await exec(sql, keys.map(k => normalize(row[k])));
-  }
-}
+// ---------- stock math ----------
 
-function normalize(v: any): any {
-  if (v === undefined || v === null) return null;
-  if (typeof v === 'boolean') return v ? 1 : 0;
-  if (typeof v === 'object') return JSON.stringify(v);
-  return v;
-}
-
-// Recipe ingredients come via GET /api/recipes (each recipe has .ingredients[]).
-export async function upsertRecipeIngredients(recipeId: string, ingredients: any[]) {
-  await exec('delete from recipe_ingredients where recipe_id=?', [recipeId]);
-  for (const ing of ingredients ?? []) {
-    await exec(
-      'insert or replace into recipe_ingredients(id,recipe_id,item_id,qty) values(?,?,?,?)',
-      [ing.id ?? `${recipeId}:${ing.item_id}`, recipeId, ing.item_id, Number(ing.qty) ?? 0]);
-  }
-}
-
-// ---------- local stock math (mirrors server/src/lib/stock.ts) ----------
-
-const SIGN: Record<string, number> = {
-  purchase_receive: 1, opening: 1, return: 1, transfer_in: 1,
-  meal_issue: -1, manual_issue: -1, wastage: -1, transfer_out: -1,
-  adjustment: 1, // signed delta carried in qty
+export const MOVEMENT_SIGNS: Record<string, number> = {
+  receive: 1, opening: 1, return: 1, meal_return: 1, transfer_in: 1,
+  issue: -1, meal_issue: -1, wastage: -1, transfer_out: -1,
+  adjustment: 0, // signed delta in qty
+};
+// legacy type names that may still exist in old rows
+const LEGACY_SIGN: Record<string, number> = {
+  purchase_receive: 1, manual_issue: -1,
 };
 
-export async function insertMovement(m: {
-  id: string; item_id: string; warehouse_id: string; type: string;
-  qty: number; unit_cost?: number | null; ref_type?: string | null;
-  ref_id?: string | null; note?: string | null; occurred_at?: string;
-}) {
-  // idempotent: skip if movement already exists
-  const dup = await get('select id from stock_movements where id=?', [m.id]);
-  if (dup) return;
-  const absQty = Math.abs(Number(m.qty));
-  const delta = m.type === 'adjustment' ? Number(m.qty) : SIGN[m.type] * absQty;
-
-  await exec(
-    'insert or ignore into stock_balances(item_id,warehouse_id,qty,avg_cost,updated_at) values(?,?,0,0,?)',
-    [m.item_id, m.warehouse_id, new Date().toISOString()]);
-  const bal = await get<{ qty: number; avg_cost: number }>(
-    'select qty, avg_cost from stock_balances where item_id=? and warehouse_id=?',
-    [m.item_id, m.warehouse_id]);
-  const oldQty = Number(bal?.qty ?? 0);
-  const oldAvg = Number(bal?.avg_cost ?? 0);
-  const newQty = oldQty + delta;
-  if (newQty < -1e-9) {
-    throw new Error(`insufficient_stock: have ${oldQty}, need ${Math.abs(delta)}`);
-  }
-  let newAvg = oldAvg;
-  if (delta > 0 && m.unit_cost != null && newQty > 0) {
-    newAvg = (oldQty * oldAvg + delta * Number(m.unit_cost)) / newQty;
-  } else if (newQty <= 0) {
-    newAvg = 0;
-  }
-  newAvg = Math.round(newAvg * 10000) / 10000;
-
-  await exec(
-    `insert into stock_movements(id,org_id,item_id,warehouse_id,type,qty,unit_cost,ref_type,ref_id,note,occurred_at,created_at)
-     values(?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [m.id, null, m.item_id, m.warehouse_id, m.type, delta, m.unit_cost ?? null,
-     m.ref_type ?? null, m.ref_id ?? null, m.note ?? null,
-     m.occurred_at ?? new Date().toISOString(), new Date().toISOString()]);
-  await exec(
-    'update stock_balances set qty=?, avg_cost=?, updated_at=? where item_id=? and warehouse_id=?',
-    [Math.max(newQty, 0), newAvg, new Date().toISOString(), m.item_id, m.warehouse_id]);
+export function movementDelta(type: string, qty: number): number {
+  if (type === 'adjustment') return Number(qty);
+  const s = MOVEMENT_SIGNS[type] ?? LEGACY_SIGN[type];
+  if (s === undefined) return 0;
+  return s * Math.abs(Number(qty));
 }
 
-/**
- * Child tables whose rows get server-generated UUIDs (purchase_items,
- * stock_issue_items, meal_consumptions, meal_returns) can't be reconciled by id.
- * For every parent id present in this pull, wipe local child rows first — the
- * server rows that follow are authoritative. Parents still pending in the local
- * queue never appear in the pull, so their local children are preserved.
- */
-export async function reconcilePulledChildren(data: Record<string, any[] | undefined>) {
-  const mappings: [string, string][] = [
-    ['purchase_items', 'purchase_id'],
-    ['stock_issue_items', 'issue_id'],
-    ['meal_consumptions', 'meal_id'],
-    ['meal_returns', 'meal_id'],
-  ];
-  for (const [table, parentCol] of mappings) {
-    const rows = data[table];
-    if (!Array.isArray(rows) || !rows.length) continue;
-    const parentIds = [...new Set(rows.map(r => r[parentCol]).filter(Boolean))];
-    for (const pid of parentIds) {
-      await exec(`delete from ${table} where ${parentCol}=?`, [pid]);
-    }
-  }
-  // budgets: drop optimistic 'local:' rows once the server row for that month arrives
-  await exec(
-    `delete from budgets where id like 'local:%'
-       and exists (select 1 from budgets b2 where b2.id not like 'local:%' and b2.month = budgets.month)`);
-}
-
-/**
- * After a successful sync pull, remove locally-synthesized stock movements
- * (ids contain ':') whose entity has been confirmed by the server — the pull
- * brings the real server movements (UUID ids) for the same ref. Movements whose
- * entity is still sitting in the local sync_queue are kept so offline history
- * stays intact until the op is pushed.
- */
-export async function purgeConfirmedLocalMovements() {
-  await exec(
-    `delete from stock_movements
-     where instr(id, ':') > 0 and ref_id is not null
-       and not exists (
-         select 1 from sync_queue q
-         where q.payload_json like '%' || stock_movements.ref_id || '%'
-       )`);
-}
-
-export async function balanceOf(itemId: string, warehouseId: string) {
-  const b = await get<{ qty: number; avg_cost: number }>(
-    'select qty, avg_cost from stock_balances where item_id=? and warehouse_id=?',
+export async function balanceOf(itemId: string, warehouseId: string): Promise<number> {
+  const b = await get<{ qty: number }>(
+    'select qty from stock_balances where item_id=? and warehouse_id=?',
     [itemId, warehouseId]);
-  return { qty: Number(b?.qty ?? 0), avgCost: Number(b?.avg_cost ?? 0) };
+  return Number(b?.qty ?? 0);
 }
 
-// ---------- local entity writes (mirror what the server will apply) ----------
-
-export async function localPurchase(p: any) {
-  await upsertRows('purchases', [{
-    id: p.id, org_id: p.org_id ?? null, invoice_no: p.invoice_no,
-    supplier_id: p.supplier_id ?? null, purchase_date: p.purchase_date ?? null,
-    subtotal: p.subtotal ?? 0, transport: p.transport ?? 0, discount: p.discount ?? 0,
-    total: p.total ?? 0, amount_paid: p.amount_paid ?? 0,
-    status: p.status ?? 'unpaid', notes: p.notes ?? null,
-    receipt_url: p.receipt_url ?? null, idempotency_key: p.idempotency_key ?? null,
-    created_by: p.created_by ?? null, created_at: p.created_at ?? new Date().toISOString(),
-  }]);
-  for (const it of p.items ?? []) {
-    await upsertRows('purchase_items', [{
-      id: it.id ?? `${p.id}:${it.item_id}`, purchase_id: p.id, item_id: it.item_id,
-      qty: it.qty, unit_id: it.unit_id ?? null, unit_price: it.unit_price,
-      total: Number(it.qty) * Number(it.unit_price), batch_id: null,
-    }]);
-    await insertMovement({
-      id: it.movement_id ?? `${p.id}:mv:${it.item_id}`, item_id: it.item_id,
-      warehouse_id: p.warehouse_id, type: 'purchase_receive', qty: it.qty,
-      unit_cost: it.unit_price, ref_type: 'purchase', ref_id: p.id,
-      occurred_at: p.purchase_date ? `${p.purchase_date}T00:00:00Z` : undefined,
-    });
-  }
-  if (Number(p.amount_paid) > 0 && p.supplier_id) {
-    await upsertRows('supplier_payments', [{
-      id: p.initial_payment_id ?? `${p.id}:pay`, org_id: p.org_id ?? null,
-      supplier_id: p.supplier_id, purchase_id: p.id, amount: p.amount_paid,
-      method: p.payment_method ?? 'cash', paid_at: new Date().toISOString(),
-      note: 'against invoice', created_by: p.created_by ?? null,
-      created_at: new Date().toISOString(),
-    }]);
-  }
-}
-
-export async function localPayment(pay: any) {
-  await upsertRows('supplier_payments', [{
-    id: pay.id, org_id: pay.org_id ?? null, supplier_id: pay.supplier_id,
-    purchase_id: pay.purchase_id ?? null, amount: pay.amount,
-    method: pay.method ?? 'cash', paid_at: pay.paid_at ?? new Date().toISOString(),
-    note: pay.note ?? null, created_by: pay.created_by ?? null,
-    created_at: new Date().toISOString(),
-  }]);
-  if (pay.purchase_id) {
-    const pur = await get<any>('select * from purchases where id=?', [pay.purchase_id]);
-    if (pur) {
-      const paid = Number(pur.amount_paid ?? 0) + Number(pay.amount);
-      const total = Number(pur.total ?? 0);
-      await exec('update purchases set amount_paid=?, status=? where id=?',
-        [paid, paid >= total ? 'paid' : paid > 0 ? 'partial' : 'unpaid', pur.id]);
-    }
-  }
-}
-
-export async function localIssue(issue: any) {
-  await upsertRows('stock_issues', [{
-    id: issue.id, org_id: issue.org_id ?? null, warehouse_id: issue.warehouse_id,
-    purpose: issue.purpose, recipient: issue.recipient ?? null,
-    issued_by: issue.issued_by ?? null,
-    issued_at: issue.issued_at ?? new Date().toISOString(),
-    note: issue.note ?? null, created_at: new Date().toISOString(),
-  }]);
-  for (const it of issue.items ?? []) {
-    const mvId = it.movement_id ?? `${issue.id}:mv:${it.item_id}:${Math.random().toString(36).slice(2, 8)}`;
-    await upsertRows('stock_issue_items', [{
-      id: it.id ?? `${issue.id}:${it.item_id}:${Math.random().toString(36).slice(2, 8)}`,
-      issue_id: issue.id, item_id: it.item_id, qty: it.qty, stock_movement_id: mvId,
-    }]);
-    await insertMovement({
-      id: mvId, item_id: it.item_id,
-      warehouse_id: issue.warehouse_id, type: 'manual_issue', qty: it.qty,
-      ref_type: 'issue', ref_id: issue.id, note: issue.purpose,
-      occurred_at: issue.issued_at,
-    });
-  }
-}
-
-export async function localWastage(w: any) {
-  const bal = await balanceOf(w.item_id, w.warehouse_id);
-  const unitCost = bal.avgCost;
-  const value = Math.round(Number(w.qty) * unitCost * 100) / 100;
-  await upsertRows('wastage', [{
-    id: w.id, org_id: w.org_id ?? null, item_id: w.item_id,
-    warehouse_id: w.warehouse_id, qty: w.qty, reason: w.reason ?? null,
-    wastage_date: w.wastage_date ?? null, unit_cost: unitCost, value,
-    stock_movement_id: `${w.id}:mv`, created_by: w.created_by ?? null,
-    created_at: new Date().toISOString(),
-  }]);
-  await insertMovement({
-    id: `${w.id}:mv`, item_id: w.item_id, warehouse_id: w.warehouse_id,
-    type: 'wastage', qty: w.qty, unit_cost: unitCost, ref_type: 'wastage',
-    ref_id: w.id, note: w.reason, occurred_at: w.wastage_date,
-  });
-}
-
-export async function localAdjustmentRequest(a: any) {
-  const bal = await balanceOf(a.item_id, a.warehouse_id);
-  const actual = Number(a.actual_qty);
-  const diff = Math.round((actual - bal.qty) * 10000) / 10000;
-  await upsertRows('stock_adjustments', [{
-    id: a.id, org_id: a.org_id ?? null, item_id: a.item_id,
-    warehouse_id: a.warehouse_id, system_qty: bal.qty, actual_qty: actual,
-    difference: diff, reason: a.reason ?? null, status: 'pending',
-    requested_by: a.requested_by ?? null, created_at: new Date().toISOString(),
-  }]);
-}
-
-export async function localAdjustmentDecide(a: any) {
-  const adj = await get<any>('select * from stock_adjustments where id=?', [a.id]);
-  if (!adj || adj.status !== 'pending') return;
-  if (a.approve && Number(adj.difference) !== 0) {
-    const bal = await balanceOf(adj.item_id, adj.warehouse_id);
-    await insertMovement({
-      id: `${a.id}:mv`, item_id: adj.item_id, warehouse_id: adj.warehouse_id,
-      type: 'adjustment', qty: Number(adj.difference),
-      unit_cost: bal.avgCost || null, ref_type: 'adjustment', ref_id: a.id,
-      note: adj.reason,
-    });
-    await exec('update stock_adjustments set stock_movement_id=? where id=?', [`${a.id}:mv`, a.id]);
-  }
-  await exec(`update stock_adjustments set status=?, decided_at=? where id=?`,
-    [a.approve ? 'approved' : 'rejected', new Date().toISOString(), a.id]);
-}
-
-export async function localTransferCreate(t: any) {
-  await upsertRows('stock_transfers', [{
-    id: t.id, org_id: t.org_id ?? null, item_id: t.item_id,
-    from_warehouse_id: t.from_warehouse_id, to_warehouse_id: t.to_warehouse_id,
-    qty: t.qty, status: 'pending', note: t.note ?? null,
-    requested_by: t.requested_by ?? null, created_at: new Date().toISOString(),
-  }]);
-}
-
-export async function localTransferComplete(t: any) {
-  const tr = await get<any>('select * from stock_transfers where id=?', [t.id ?? t.transfer_id]);
-  if (!tr || tr.status === 'completed') return;
-  const src = await balanceOf(tr.item_id, tr.from_warehouse_id);
-  await insertMovement({
-    id: `${tr.id}:out`, item_id: tr.item_id, warehouse_id: tr.from_warehouse_id,
-    type: 'transfer_out', qty: tr.qty, unit_cost: src.avgCost, ref_type: 'transfer', ref_id: tr.id,
-  });
-  await insertMovement({
-    id: `${tr.id}:in`, item_id: tr.item_id, warehouse_id: tr.to_warehouse_id,
-    type: 'transfer_in', qty: tr.qty, unit_cost: src.avgCost, ref_type: 'transfer', ref_id: tr.id,
-  });
-  await exec(`update stock_transfers set status='completed', completed_at=? where id=?`,
-    [new Date().toISOString(), tr.id]);
-}
-
-export async function localMealIssue(m: any) {
-  await upsertRows('meals', [{
-    id: m.id, org_id: m.org_id ?? null, meal_plan_id: m.meal_plan_id ?? null,
-    recipe_id: m.recipe_id ?? null, name: m.name, meal_date: m.meal_date,
-    meal_type: m.meal_type ?? 'lunch', planned_servings: m.planned_servings ?? null,
-    status: 'preparing', cook_name: m.cook_name ?? null, warehouse_id: m.warehouse_id,
-    cooking_expense: Number(m.cooking_expense ?? 0), ingredient_cost: m.ingredient_cost ?? 0,
-    total_cost: m.total_cost ?? 0, created_by: m.created_by ?? null,
-    created_at: m.created_at ?? new Date().toISOString(),
-  }]);
-  let ingredientCost = 0;
-  for (const ing of m.ingredients ?? []) {
-    const qtyN = Number(ing.qty);
-    if (!(qtyN > 0)) continue;
-    const unitCost = ing.unit_cost ?? (await balanceOf(ing.item_id, m.warehouse_id)).avgCost;
-    const mvId = `${m.id}:mv:${ing.item_id}:${Math.random().toString(36).slice(2, 8)}`;
-    await upsertRows('meal_consumptions', [{
-      id: `${m.id}:mc:${ing.item_id}:${Math.random().toString(36).slice(2, 8)}`,
-      meal_id: m.id, item_id: ing.item_id,
-      qty: qtyN, unit_cost: unitCost, stock_movement_id: mvId,
-    }]);
-    await insertMovement({
-      id: mvId, item_id: ing.item_id,
-      warehouse_id: m.warehouse_id, type: 'meal_issue', qty: qtyN,
-      unit_cost: unitCost, ref_type: 'meal', ref_id: m.id,
-      occurred_at: `${m.meal_date}T00:00:00Z`,
-    });
-    ingredientCost += qtyN * unitCost;
-  }
-  const total = Math.round((ingredientCost + Number(m.cooking_expense ?? 0)) * 100) / 100;
-  await exec('update meals set ingredient_cost=?, total_cost=? where id=?',
-    [Math.round(ingredientCost * 100) / 100, total, m.id]);
-}
-
-export async function localMealComplete(mealId: string, p: any) {
-  const meal = await get<any>('select * from meals where id=?', [mealId]);
-  if (!meal) return;
-  let returnedValue = 0;
-  const wh = meal.warehouse_id;
-  for (const ret of p.returns ?? []) {
-    const qtyN = Number(ret.qty);
-    if (!(qtyN > 0)) continue;
-    let unitCost = ret.unit_cost != null ? Number(ret.unit_cost) : NaN;
-    if (!Number.isFinite(unitCost)) {
-      const cons = await get<any>(
-        'select unit_cost from meal_consumptions where meal_id=? and item_id=? limit 1',
-        [mealId, ret.item_id]);
-      unitCost = cons ? Number(cons.unit_cost) : (await balanceOf(ret.item_id, wh)).avgCost;
-    }
-    const mvId = `${mealId}:retmv:${ret.item_id}:${Math.random().toString(36).slice(2, 8)}`;
-    await upsertRows('meal_returns', [{
-      id: `${mealId}:mr:${ret.item_id}:${Math.random().toString(36).slice(2, 8)}`,
-      meal_id: mealId, item_id: ret.item_id, qty: qtyN, unit_cost: unitCost,
-      stock_movement_id: mvId,
-    }]);
-    await insertMovement({
-      id: mvId, item_id: ret.item_id, warehouse_id: wh, type: 'return', qty: qtyN,
-      unit_cost: unitCost, ref_type: 'meal_return', ref_id: mealId,
-    });
-    returnedValue += qtyN * unitCost;
-  }
-  returnedValue = Math.round(returnedValue * 100) / 100;
-  const ingredientCost = Math.max(0, Math.round((Number(meal.ingredient_cost ?? 0) - returnedValue) * 100) / 100);
-  const cooking = p.cooking_expense != null ? Number(p.cooking_expense) : Number(meal.cooking_expense ?? 0);
-  const total = Math.round((ingredientCost + cooking) * 100) / 100;
+/** Recompute a balance from the movement ledger (source of truth). */
+export async function recomputeBalance(itemId: string, warehouseId: string) {
+  const rows = await all<{ type: string; qty: number }>(
+    `select type, qty from stock_movements where item_id=? and warehouse_id=?`,
+    [itemId, warehouseId]);
+  let qty = 0;
+  for (const r of rows) qty += movementDelta(r.type, r.qty);
+  qty = Math.round(qty * 10000) / 10000;
   await exec(
-    `update meals set status='completed', actual_servings=?, cooking_expense=?,
-       ingredient_cost=?, total_cost=?, waste_qty=?, waste_cost=?, completed_at=? where id=?`,
-    [p.actual_servings ?? meal.actual_servings ?? null, cooking, ingredientCost, total,
-     p.waste_qty ?? meal.waste_qty ?? null, p.waste_cost ?? meal.waste_cost ?? null,
-     new Date().toISOString(), mealId]);
-  if (meal.meal_plan_id) {
-    await exec(`update meal_plans set status='completed' where id=?`, [meal.meal_plan_id]);
+    `insert or replace into stock_balances(item_id,warehouse_id,qty,updated_at) values(?,?,?,?)`,
+    [itemId, warehouseId, Math.max(qty, 0), new Date().toISOString()]);
+  return qty;
+}
+
+export async function totalQtyOf(itemId: string): Promise<number> {
+  const r = await get<{ q: number }>(
+    `select coalesce(sum(qty),0) q from stock_balances where item_id=?`, [itemId]);
+  return Number(r?.q ?? 0);
+}
+
+/** Insert a ledger row, then recompute the balance. Validates negative stock. */
+export async function insertMovement(m: {
+  id?: string; item_id: string; warehouse_id: string; type: string;
+  qty: number; ref_type?: string | null; ref_id?: string | null;
+  note?: string | null; occurred_at?: string;
+}) {
+  const id = m.id ?? randomUUID();
+  const dup = await get('select id from stock_movements where id=?', [id]);
+  if (dup) return id;
+  const delta = movementDelta(m.type, m.qty);
+  if (delta < 0) {
+    const cur = await balanceOf(m.item_id, m.warehouse_id);
+    if (cur + delta < -1e-9) {
+      throw new Error(`insufficient_stock: have ${cur}, need ${Math.abs(delta)}`);
+    }
   }
+  await exec(
+    `insert into stock_movements(id,item_id,warehouse_id,type,qty,ref_type,ref_id,note,occurred_at,created_at)
+     values(?,?,?,?,?,?,?,?,?,?)`,
+    [id, m.item_id, m.warehouse_id, m.type, delta, m.ref_type ?? null, m.ref_id ?? null,
+     m.note ?? null, m.occurred_at ?? new Date().toISOString(), new Date().toISOString()]);
+  await recomputeBalance(m.item_id, m.warehouse_id);
+  return id;
 }
 
-export async function localExpense(e: any) {
-  await upsertRows('expenses', [{
-    id: e.id, org_id: e.org_id ?? null, category_id: e.category_id ?? null,
-    amount: e.amount, expense_date: e.expense_date ?? null,
-    method: e.method ?? 'cash', description: e.description ?? null,
-    receipt_url: e.receipt_url ?? null, created_by: e.created_by ?? null,
-    created_at: e.created_at ?? new Date().toISOString(),
-  }]);
+// ---------- item helpers ----------
+
+export async function itemUnitCode(itemId: string): Promise<string> {
+  const r = await get<{ code: string }>(
+    `select u.code from items i join units u on u.id=i.unit_id where i.id=?`, [itemId]);
+  return r?.code ?? '';
 }
 
-export async function localBudgetSet(b: any) {
-  const month = b.month.includes('-01') || b.month.length === 10 ? b.month : `${b.month}-01`;
-  const existing = await get<any>('select id from budgets where month=? order by rowid desc limit 1', [month]);
-  await exec('insert or replace into budgets(id,org_id,month,amount) values(?,?,?,?)',
-    [existing?.id ?? `local:${month}`, b.org_id ?? null, month, Number(b.amount)]);
+// ---------- receipts (incoming stock) ----------
+
+export async function receiptCreate(r: {
+  id?: string; receipt_no?: string; received_from?: string; receipt_type?: string;
+  received_at?: string; notes?: string;
+  items: { item_id: string; qty: number; warehouse_id?: string }[];
+}) {
+  const id = r.id ?? randomUUID();
+  const wh = r.items[0]?.warehouse_id ?? (await defaultWarehouseId());
+  await tx(async () => {
+    await exec(
+      `insert into receipts(id,receipt_no,received_from,receipt_type,received_at,notes,created_at)
+       values(?,?,?,?,?,?,?)`,
+      [id, r.receipt_no ?? null, r.received_from ?? null,
+       r.receipt_type ?? 'market', r.received_at ?? new Date().toISOString(),
+       r.notes ?? null, new Date().toISOString()]);
+    for (const it of r.items) {
+      const qtyN = Number(it.qty);
+      if (!(qtyN > 0)) continue;
+      await exec(`insert into receipt_items(id,receipt_id,item_id,qty) values(?,?,?,?)`,
+        [randomUUID(), id, it.item_id, qtyN]);
+      await insertMovement({
+        item_id: it.item_id, warehouse_id: it.warehouse_id ?? wh,
+        type: 'receive', qty: qtyN, ref_type: 'receipt', ref_id: id,
+        occurred_at: r.received_at,
+      });
+    }
+  });
+  notifyDbChange();
+  return id;
 }
 
-export async function localItemCreate(i: any) {
-  await upsertRows('items', [{
-    id: i.id, org_id: i.org_id ?? null, name: i.name, name_ur: i.name_ur ?? null,
-    category_id: i.category_id ?? null, unit_id: i.unit_id ?? null,
-    min_stock: Number(i.min_stock ?? 0), storage_location: i.storage_location ?? null,
-    warehouse_id: i.warehouse_id ?? null, image_url: i.image_url ?? null,
-    tracks_expiry: i.tracks_expiry ? 1 : 0, is_active: 1,
-    created_at: i.created_at ?? new Date().toISOString(),
-  }]);
+export async function receiptDelete(id: string) {
+  const rows = await all<any>(`select * from receipt_items where receipt_id=?`, [id]);
+  await tx(async () => {
+    for (const it of rows) {
+      const wh = await warehouseOfMovement(`${id}`) ?? (await defaultWarehouseId());
+      await exec(`delete from stock_movements where ref_type='receipt' and ref_id=? and item_id=?`, [id, it.item_id]);
+      await recomputeBalance(it.item_id, wh);
+    }
+    await exec(`delete from receipt_items where receipt_id=?`, [id]);
+    await exec(`delete from receipts where id=?`, [id]);
+  });
+  notifyDbChange();
 }
-export async function localItemUpdate(i: any) {
-  const cols = ['name', 'name_ur', 'category_id', 'unit_id', 'min_stock',
-    'storage_location', 'warehouse_id', 'image_url', 'tracks_expiry', 'is_active'] as const;
+
+async function warehouseOfMovement(_refId: string): Promise<string | null> {
+  return defaultWarehouseId();
+}
+
+export async function receiptUpdate(id: string, r: {
+  receipt_no?: string; received_from?: string; receipt_type?: string;
+  received_at?: string; notes?: string;
+  items: { item_id: string; qty: number; warehouse_id?: string }[];
+}) {
+  await receiptDelete(id);
+  await receiptCreate({ ...r, id });
+}
+
+// ---------- stock issues (manual use) ----------
+
+export async function issueCreate(i: {
+  id?: string; warehouse_id?: string; purpose?: string; issued_to?: string;
+  issued_by?: string; issued_at?: string; note?: string;
+  items: { item_id: string; qty: number }[];
+}) {
+  const id = i.id ?? randomUUID();
+  const wh = i.warehouse_id ?? (await defaultWarehouseId());
+  await tx(async () => {
+    await exec(
+      `insert into stock_issues(id,warehouse_id,purpose,issued_to,issued_by,issued_at,note,created_at)
+       values(?,?,?,?,?,?,?,?)`,
+      [id, wh, i.purpose ?? 'general', i.issued_to ?? null, i.issued_by ?? null,
+       i.issued_at ?? new Date().toISOString(), i.note ?? null, new Date().toISOString()]);
+    for (const it of i.items) {
+      const qtyN = Number(it.qty);
+      if (!(qtyN > 0)) continue;
+      await exec(`insert into stock_issue_items(id,issue_id,item_id,qty) values(?,?,?,?)`,
+        [randomUUID(), id, it.item_id, qtyN]);
+      await insertMovement({
+        item_id: it.item_id, warehouse_id: wh, type: 'issue', qty: qtyN,
+        ref_type: 'issue', ref_id: id, note: i.purpose, occurred_at: i.issued_at,
+      });
+    }
+  });
+  notifyDbChange();
+  return id;
+}
+
+export async function issueDelete(id: string) {
+  const rows = await all<any>(`select * from stock_issue_items where issue_id=?`, [id]);
+  const iss = await get<any>(`select warehouse_id from stock_issues where id=?`, [id]);
+  await tx(async () => {
+    for (const it of rows) {
+      await exec(`delete from stock_movements where ref_type='issue' and ref_id=? and item_id=?`, [id, it.item_id]);
+      await recomputeBalance(it.item_id, iss?.warehouse_id ?? (await defaultWarehouseId()));
+    }
+    await exec(`delete from stock_issue_items where issue_id=?`, [id]);
+    await exec(`delete from stock_issues where id=?`, [id]);
+  });
+  notifyDbChange();
+}
+
+// ---------- wastage ----------
+
+export async function wastageCreate(w: {
+  id?: string; item_id: string; warehouse_id?: string; qty: number;
+  reason?: string; wastage_date?: string;
+}) {
+  const id = w.id ?? randomUUID();
+  const wh = w.warehouse_id ?? (await defaultWarehouseId());
+  await tx(async () => {
+    await exec(
+      `insert into wastage(id,item_id,warehouse_id,qty,reason,wastage_date,created_at) values(?,?,?,?,?,?,?)`,
+      [id, w.item_id, wh, Number(w.qty), w.reason ?? null,
+       w.wastage_date ?? new Date().toISOString().slice(0, 10), new Date().toISOString()]);
+    await insertMovement({
+      item_id: w.item_id, warehouse_id: wh, type: 'wastage', qty: w.qty,
+      ref_type: 'wastage', ref_id: id, note: w.reason, occurred_at: w.wastage_date,
+    });
+  });
+  notifyDbChange();
+  return id;
+}
+
+export async function wastageDelete(id: string) {
+  const w = await get<any>(`select * from wastage where id=?`, [id]);
+  if (!w) return;
+  await tx(async () => {
+    await exec(`delete from stock_movements where ref_type='wastage' and ref_id=?`, [id]);
+    await exec(`delete from wastage where id=?`, [id]);
+    await recomputeBalance(w.item_id, w.warehouse_id);
+  });
+  notifyDbChange();
+}
+
+// ---------- stock verification / adjustment ----------
+
+export async function adjustmentCreate(a: {
+  id?: string; item_id: string; warehouse_id?: string;
+  actual_qty: number; reason?: string;
+}) {
+  const id = a.id ?? randomUUID();
+  const wh = a.warehouse_id ?? (await defaultWarehouseId());
+  const sys = await balanceOf(a.item_id, wh);
+  const actual = Number(a.actual_qty);
+  const diff = Math.round((actual - sys) * 10000) / 10000;
+  if (Math.abs(diff) < 1e-9) return null;
+  await tx(async () => {
+    await exec(
+      `insert into stock_adjustments(id,item_id,warehouse_id,system_qty,actual_qty,difference,reason,created_at)
+       values(?,?,?,?,?,?,?,?)`,
+      [id, a.item_id, wh, sys, actual, diff, a.reason ?? null, new Date().toISOString()]);
+    await insertMovement({
+      item_id: a.item_id, warehouse_id: wh, type: 'adjustment', qty: diff,
+      ref_type: 'adjustment', ref_id: id, note: a.reason,
+    });
+  });
+  notifyDbChange();
+  return id;
+}
+
+// ---------- transfers ----------
+
+export async function transferCreate(t: {
+  id?: string; item_id: string; from_warehouse_id: string; to_warehouse_id: string;
+  qty: number; note?: string;
+}) {
+  const id = t.id ?? randomUUID();
+  await tx(async () => {
+    await exec(
+      `insert into stock_transfers(id,item_id,from_warehouse_id,to_warehouse_id,qty,note,created_at,completed_at)
+       values(?,?,?,?,?,?,?,?)`,
+      [id, t.item_id, t.from_warehouse_id, t.to_warehouse_id, Number(t.qty),
+       t.note ?? null, new Date().toISOString(), new Date().toISOString()]);
+    await insertMovement({ item_id: t.item_id, warehouse_id: t.from_warehouse_id,
+      type: 'transfer_out', qty: t.qty, ref_type: 'transfer', ref_id: id });
+    await insertMovement({ item_id: t.item_id, warehouse_id: t.to_warehouse_id,
+      type: 'transfer_in', qty: t.qty, ref_type: 'transfer', ref_id: id });
+  });
+  notifyDbChange();
+  return id;
+}
+
+// ---------- meal plans (multi-dish) ----------
+
+export async function planCreate(p: {
+  id?: string; meal_date: string; meal_type: string; expected_people?: number;
+  notes?: string; dishes: { recipe_id?: string; custom_name?: string }[];
+}) {
+  const id = p.id ?? randomUUID();
+  await tx(async () => {
+    await exec(
+      `insert into meal_plans(id,meal_date,meal_type,expected_people,notes,status,created_at)
+       values(?,?,?,?,?,'planned',?)`,
+      [id, p.meal_date, p.meal_type, p.expected_people ?? null,
+       p.notes ?? null, new Date().toISOString()]);
+    let ord = 0;
+    for (const dsh of p.dishes) {
+      await exec(
+        `insert into meal_plan_dishes(id,plan_id,recipe_id,custom_name,sort_order) values(?,?,?,?,?)`,
+        [randomUUID(), id, dsh.recipe_id ?? null, dsh.custom_name ?? null, ord++]);
+    }
+  });
+  notifyDbChange();
+  return id;
+}
+
+export async function planUpdate(id: string, p: {
+  meal_date?: string; meal_type?: string; expected_people?: number;
+  notes?: string; dishes?: { recipe_id?: string; custom_name?: string }[];
+}) {
+  await tx(async () => {
+    const fields: [string, any][] = [
+      ['meal_date', p.meal_date], ['meal_type', p.meal_type],
+      ['expected_people', p.expected_people], ['notes', p.notes],
+    ];
+    const sets: string[] = [];
+    const params: any[] = [];
+    for (const [k, v] of fields) {
+      if (v !== undefined) { sets.push(`${k}=?`); params.push(v); }
+    }
+    if (sets.length) await exec(`update meal_plans set ${sets.join(',')} where id=?`, [...params, id]);
+    if (Array.isArray(p.dishes)) {
+      await exec(`delete from meal_plan_dishes where plan_id=?`, [id]);
+      let ord = 0;
+      for (const d of p.dishes) {
+        await exec(`insert into meal_plan_dishes(id,plan_id,recipe_id,custom_name,sort_order) values(?,?,?,?,?)`,
+          [randomUUID(), id, d.recipe_id ?? null, d.custom_name ?? null, ord++]);
+      }
+    }
+  });
+  notifyDbChange();
+}
+
+export async function planDelete(id: string) {
+  await tx(async () => {
+    await exec(`delete from meal_plan_dishes where plan_id=?`, [id]);
+    await exec(`delete from meal_plans where id=?`, [id]);
+  });
+  notifyDbChange();
+}
+
+export async function planDishes(planId: string) {
+  return all<any>(
+    `select d.*, r.name as recipe_name, r.name_ur as recipe_name_ur, r.base_servings
+     from meal_plan_dishes d left join recipes r on r.id=d.recipe_id
+     where d.plan_id=? order by d.sort_order`, [planId]);
+}
+
+// ---------- recipes (menu builder) ----------
+
+export async function recipeCreate(r: {
+  id?: string; name: string; name_ur?: string; meal_type?: string;
+  base_servings?: number; instructions?: string; notes?: string;
+  image_uri?: string;
+  ingredients: { item_id: string; qty: number }[];
+}) {
+  const id = r.id ?? randomUUID();
+  await tx(async () => {
+    await exec(
+      `insert into recipes(id,name,name_ur,meal_type,base_servings,instructions,notes,image_uri,is_active,created_at)
+       values(?,?,?,?,?,?,?,?,1,?)`,
+      [id, r.name, r.name_ur ?? null, r.meal_type ?? null,
+       Number(r.base_servings) || 1, r.instructions ?? null, r.notes ?? null,
+       r.image_uri ?? null, new Date().toISOString()]);
+    for (const ing of r.ingredients) {
+      const q = Number(ing.qty);
+      if (!(q > 0)) continue;
+      await exec(`insert into recipe_ingredients(id,recipe_id,item_id,qty) values(?,?,?,?)`,
+        [randomUUID(), id, ing.item_id, q]);
+    }
+  });
+  notifyDbChange();
+  return id;
+}
+
+export async function recipeUpdate(id: string, r: {
+  name?: string; name_ur?: string; meal_type?: string; base_servings?: number;
+  instructions?: string; notes?: string; image_uri?: string; is_active?: number;
+  ingredients?: { item_id: string; qty: number }[];
+}) {
+  const fields: [string, any][] = [
+    ['name', r.name], ['name_ur', r.name_ur], ['meal_type', r.meal_type],
+    ['base_servings', r.base_servings != null ? Number(r.base_servings) : undefined],
+    ['instructions', r.instructions], ['notes', r.notes], ['image_uri', r.image_uri],
+    ['is_active', r.is_active],
+  ];
   const sets: string[] = [];
   const params: any[] = [];
-  for (const c of cols) {
-    if (i[c] !== undefined) { sets.push(`${c}=?`); params.push(normalize(i[c])); }
+  for (const [k, v] of fields) {
+    if (v !== undefined) { sets.push(`${k}=?`); params.push(v); }
   }
-  if (sets.length) await exec(`update items set ${sets.join(',')} where id=?`, [...params, i.id]);
+  await tx(async () => {
+    if (sets.length) await exec(`update recipes set ${sets.join(',')} where id=?`, [...params, id]);
+    if (Array.isArray(r.ingredients)) {
+      await exec(`delete from recipe_ingredients where recipe_id=?`, [id]);
+      for (const ing of r.ingredients) {
+        const q = Number(ing.qty);
+        if (!(q > 0)) continue;
+        await exec(`insert into recipe_ingredients(id,recipe_id,item_id,qty) values(?,?,?,?)`,
+          [randomUUID(), id, ing.item_id, q]);
+      }
+    }
+  });
+  notifyDbChange();
 }
 
-export async function localSupplierCreate(s: any) {
-  await upsertRows('suppliers', [{
-    id: s.id, org_id: s.org_id ?? null, name: s.name, phone: s.phone ?? null,
-    address: s.address ?? null, notes: s.notes ?? null, is_active: 1,
-    created_at: s.created_at ?? new Date().toISOString(),
-  }]);
+export async function recipeDelete(id: string) {
+  // archive rather than delete so meal history keeps its snapshot
+  await recipeUpdate(id, { is_active: 0 });
 }
 
-export async function localRecipeCreate(r: any) {
-  await upsertRows('recipes', [{
-    id: r.id, org_id: r.org_id ?? null, name: r.name, name_ur: r.name_ur ?? null,
-    meal_type: r.meal_type ?? null, base_servings: Number(r.base_servings ?? 1),
-    notes: r.notes ?? null, is_active: 1,
-  }]);
-  await upsertRecipeIngredients(r.id, r.ingredients);
+// ---------- meals (prepare / complete) ----------
+
+/**
+ * Ingredient requirement for a set of dishes at a given serving count.
+ * Returns consolidated [{item_id, name, unit_code, required, available}].
+ */
+export async function mealRequirements(dishes: {
+  recipe_id?: string; custom_name?: string; servings?: number;
+}[], expectedPeople: number, warehouseId?: string) {
+  const wh = warehouseId ?? (await defaultWarehouseId());
+  const totals = new Map<string, number>();
+  for (const d of dishes) {
+    if (!d.recipe_id) continue;
+    const r = await get<any>(`select * from recipes where id=?`, [d.recipe_id]);
+    if (!r) continue;
+    const servings = Number(d.servings) || expectedPeople || Number(r.base_servings) || 1;
+    const scale = servings / (Number(r.base_servings) || 1);
+    const ings = await all<any>(`select * from recipe_ingredients where recipe_id=?`, [d.recipe_id]);
+    for (const ing of ings) {
+      totals.set(ing.item_id, (totals.get(ing.item_id) ?? 0) + Number(ing.qty) * scale);
+    }
+  }
+  const out: any[] = [];
+  for (const [itemId, required] of totals) {
+    const it = await get<any>(
+      `select i.*, c.name as category_name, u.code as unit_code
+       from items i left join categories c on c.id=i.category_id left join units u on u.id=i.unit_id
+       where i.id=?`, [itemId]);
+    const available = wh ? await balanceOf(itemId, wh) : await totalQtyOf(itemId);
+    out.push({
+      item_id: itemId, name: it?.name ?? 'Unknown', name_ur: it?.name_ur,
+      unit_code: it?.unit_code ?? '', required: Math.round(required * 1000) / 1000,
+      available: Math.round(available * 1000) / 1000,
+      shortage: Math.max(0, Math.round((required - available) * 1000) / 1000),
+    });
+  }
+  return out;
 }
-export async function localRecipeUpdate(r: any) {
-  const cols = ['name', 'name_ur', 'meal_type', 'base_servings', 'notes', 'is_active'] as const;
+
+/** Confirm & issue ingredients for a meal (deducts stock, status -> cooking). */
+export async function mealIssue(m: {
+  id?: string; meal_plan_id?: string; name: string; meal_date: string;
+  meal_type?: string; planned_servings?: number; cook_name?: string;
+  warehouse_id?: string; notes?: string;
+  dishes: { recipe_id?: string; custom_name?: string }[];
+  ingredients: { item_id: string; qty: number }[];
+}) {
+  const id = m.id ?? randomUUID();
+  const wh = m.warehouse_id ?? (await defaultWarehouseId());
+  await tx(async () => {
+    await exec(
+      `insert into meals(id,meal_plan_id,name,meal_date,meal_type,planned_servings,actual_servings,
+         status,cook_name,notes,created_at) values(?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, m.meal_plan_id ?? null, m.name, m.meal_date, m.meal_type ?? 'lunch',
+       m.planned_servings ?? null, null, 'cooking', m.cook_name ?? null,
+       m.notes ?? null, new Date().toISOString()]);
+    let ord = 0;
+    for (const d of m.dishes) {
+      await exec(`insert into meal_dishes(id,meal_id,recipe_id,custom_name,sort_order) values(?,?,?,?,?)`,
+        [randomUUID(), id, d.recipe_id ?? null, d.custom_name ?? null, ord++]);
+    }
+    for (const ing of m.ingredients) {
+      const q = Number(ing.qty);
+      if (!(q > 0)) continue;
+      await exec(`insert into meal_consumptions(id,meal_id,item_id,qty) values(?,?,?,?)`,
+        [randomUUID(), id, ing.item_id, q]);
+      await insertMovement({
+        item_id: ing.item_id, warehouse_id: wh, type: 'meal_issue', qty: q,
+        ref_type: 'meal', ref_id: id, occurred_at: `${m.meal_date}T00:00:00Z`,
+      });
+    }
+    if (m.meal_plan_id) {
+      await exec(`update meal_plans set status='cooking' where id=?`, [m.meal_plan_id]);
+    }
+  });
+  notifyDbChange();
+  return id;
+}
+
+/** Complete a meal: record servings, returns and wastage. */
+export async function mealComplete(mealId: string, p: {
+  actual_servings?: number; cook_name?: string; notes?: string;
+  returns?: { item_id: string; qty: number }[];
+  wastage?: { item_id: string; qty: number; reason?: string }[];
+}) {
+  const meal = await get<any>(`select * from meals where id=?`, [mealId]);
+  if (!meal) return;
+  const wh = await warehouseOfMeal(mealId) ?? (await defaultWarehouseId());
+  await tx(async () => {
+    for (const ret of p.returns ?? []) {
+      const q = Number(ret.qty);
+      if (!(q > 0)) continue;
+      await exec(`insert into meal_returns(id,meal_id,item_id,qty) values(?,?,?,?)`,
+        [randomUUID(), mealId, ret.item_id, q]);
+      await insertMovement({
+        item_id: ret.item_id, warehouse_id: wh, type: 'meal_return', qty: q,
+        ref_type: 'meal_return', ref_id: mealId,
+      });
+    }
+    for (const w of p.wastage ?? []) {
+      const q = Number(w.qty);
+      if (!(q > 0)) continue;
+      const wid = randomUUID();
+      await exec(
+        `insert into wastage(id,item_id,warehouse_id,qty,reason,wastage_date,created_at,meal_id)
+         values(?,?,?,?,?,?,?,?)`,
+        [wid, w.item_id, wh, q, w.reason ?? 'meal waste',
+         new Date().toISOString().slice(0, 10), new Date().toISOString(), mealId]);
+      await insertMovement({
+        item_id: w.item_id, warehouse_id: wh, type: 'wastage', qty: q,
+        ref_type: 'meal_wastage', ref_id: mealId, note: w.reason ?? 'meal waste',
+      });
+    }
+    await exec(
+      `update meals set status='completed', actual_servings=?, cook_name=coalesce(?,cook_name),
+         notes=coalesce(?,notes), completed_at=? where id=?`,
+      [p.actual_servings ?? null, p.cook_name ?? null, p.notes ?? null,
+       new Date().toISOString(), mealId]);
+    if (meal.meal_plan_id) {
+      await exec(`update meal_plans set status='completed' where id=?`, [meal.meal_plan_id]);
+    }
+  });
+  notifyDbChange();
+}
+
+/** Delete a meal and reverse every stock effect it caused. */
+export async function mealDelete(mealId: string) {
+  const meal = await get<any>(`select * from meals where id=?`, [mealId]);
+  if (!meal) return;
+  const wh = await defaultWarehouseId();
+  await tx(async () => {
+    // capture items before deleting children (for balance recompute)
+    const touched = await all<{ item_id: string }>(
+      `select item_id from meal_consumptions where meal_id=?
+       union select item_id from meal_returns where meal_id=?`, [mealId, mealId]);
+    // remove wastage rows this meal created (they carry mealId in note? no —
+    // meal wastage movements use ref_type='meal_wastage'; wastage rows are
+    // standalone records, so delete only movements and child rows)
+    await exec(
+      `delete from stock_movements
+       where (ref_type='meal' and ref_id=?)
+          or (ref_type='meal_return' and ref_id=?)
+          or (ref_type='meal_wastage' and ref_id=?)`,
+      [mealId, mealId, mealId]);
+    await exec(`delete from wastage where meal_id=?`, [mealId]);
+    await exec(`delete from meal_consumptions where meal_id=?`, [mealId]);
+    await exec(`delete from meal_returns where meal_id=?`, [mealId]);
+    await exec(`delete from meal_dishes where meal_id=?`, [mealId]);
+    await exec(`delete from meals where id=?`, [mealId]);
+    // recompute balances for every touched item
+    for (const it of touched) await recomputeBalance(it.item_id, wh);
+    if (meal.meal_plan_id) {
+      await exec(`update meal_plans set status='planned' where id=? and status='cooking'`, [meal.meal_plan_id]);
+    }
+  });
+  notifyDbChange();
+}
+
+async function warehouseOfMeal(_mealId: string): Promise<string | null> {
+  return defaultWarehouseId();
+}
+
+// ---------- notes & reminders ----------
+
+export async function noteCreate(n: any) {
+  const id = n.id ?? randomUUID();
+  const now = new Date().toISOString();
+  await exec(
+    `insert into notes(id,title,body,category,priority,pinned,done,item_id,ref_type,ref_id,
+       reminder_at,photo_uri,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [id, n.title ?? '', n.body ?? null, n.category ?? 'ncat-general',
+     n.priority ?? 'normal', n.pinned ? 1 : 0, n.done ? 1 : 0,
+     n.item_id ?? null, n.ref_type ?? null, n.ref_id ?? null,
+     n.reminder_at ?? null, n.photo_uri ?? null, now, now]);
+  notifyDbChange();
+  return id;
+}
+
+export async function noteUpdate(id: string, n: any) {
+  const fields = ['title', 'body', 'category', 'priority', 'pinned', 'done',
+    'item_id', 'ref_type', 'ref_id', 'reminder_at', 'photo_uri'] as const;
   const sets: string[] = [];
   const params: any[] = [];
-  for (const c of cols) {
-    if (r[c] !== undefined) { sets.push(`${c}=?`); params.push(normalize(r[c])); }
+  for (const f of fields) {
+    if (n[f] !== undefined) {
+      sets.push(`${f}=?`);
+      params.push(f === 'pinned' || f === 'done' ? (n[f] ? 1 : 0) : n[f]);
+    }
   }
-  if (sets.length) await exec(`update recipes set ${sets.join(',')} where id=?`, [...params, r.id]);
-  if (Array.isArray(r.ingredients)) await upsertRecipeIngredients(r.id, r.ingredients);
+  if (sets.length) {
+    await exec(`update notes set ${sets.join(',')}, updated_at=? where id=?`,
+      [...params, new Date().toISOString(), id]);
+  }
+  notifyDbChange();
 }
 
-export async function localMealPlanCreate(p: any) {
-  await upsertRows('meal_plans', [{
-    id: p.id, org_id: p.org_id ?? null, recipe_id: p.recipe_id ?? null,
-    custom_name: p.custom_name ?? null, meal_date: p.meal_date,
-    meal_type: p.meal_type ?? 'lunch', planned_servings: p.planned_servings ?? null,
-    status: 'planned', warehouse_id: p.warehouse_id ?? null,
-    created_by: p.created_by ?? null, created_at: p.created_at ?? new Date().toISOString(),
-  }]);
+export async function noteDelete(id: string) {
+  await exec(`delete from notes where id=?`, [id]);
+  notifyDbChange();
+}
+
+// ---------- catalog helpers ----------
+
+export async function defaultWarehouseId(): Promise<string> {
+  const w = await get<any>(`select id from warehouses where is_active=1 order by rowid limit 1`);
+  if (w) return w.id;
+  await exec(`insert into warehouses(id,name,name_ur,is_active) values('wh-main','Main Store','مرکزی گودام',1)`);
+  return 'wh-main';
+}
+
+export async function listItems(q?: string, categoryId?: string, status?: string) {
+  const params: any[] = [];
+  let where = `where i.is_active=1`;
+  if (q) { where += ` and (i.name like ? or ifnull(i.name_ur,'') like ?)`; params.push(`%${q}%`, `%${q}%`); }
+  if (categoryId) { where += ` and i.category_id=?`; params.push(categoryId); }
+  const rows = await all<any>(
+    `select i.*, c.name as category_name, c.name_ur as category_name_ur,
+       u.code as unit_code, u.name as unit_name,
+       (select coalesce(sum(sb.qty),0) from stock_balances sb where sb.item_id=i.id) as total_qty
+     from items i
+     left join categories c on c.id=i.category_id
+     left join units u on u.id=i.unit_id
+     ${where} order by i.name`, params);
+  return rows.filter(r => {
+    if (!status) return true;
+    const qty = Number(r.total_qty ?? 0);
+    const min = Number(r.min_stock ?? 0);
+    const st = qty <= 0 ? 'out' : (min > 0 && qty <= min ? 'low' : 'ok');
+    return st === status;
+  });
+}
+
+export async function listCategories(type = 'item') {
+  return all<any>(`select * from categories where type=? order by name`, [type]);
+}
+export async function listUnits() {
+  return all<any>(`select * from units order by code`);
+}
+export async function listWarehouses() {
+  return all<any>(`select * from warehouses where is_active=1 order by name`);
+}
+export async function listRecipes(activeOnly = true) {
+  return all<any>(
+    `select * from recipes ${activeOnly ? 'where is_active=1' : ''} order by name`);
+}
+export async function recipeIngredients(recipeId: string) {
+  return all<any>(
+    `select ri.*, i.name as item_name, i.name_ur as item_name_ur, u.code as unit_code
+     from recipe_ingredients ri
+     join items i on i.id=ri.item_id
+     left join units u on u.id=i.unit_id
+     where ri.recipe_id=?`, [recipeId]);
+}
+export async function itemMovements(itemId: string, limit = 200) {
+  return all<any>(
+    `select m.*, w.name as warehouse_name from stock_movements m
+     left join warehouses w on w.id=m.warehouse_id
+     where m.item_id=? order by m.occurred_at desc, m.rowid desc limit ?`, [itemId, limit]);
+}
+
+// ---------- sample data ----------
+
+export async function loadSampleData() {
+  const existing = await get<{ n: number }>(`select count(*) n from items`);
+  if (existing && Number(existing.n) > 0) return;
+  const wh = await defaultWarehouseId();
+  const samples: [string, string, string, string, number][] = [
+    // id-suffix, name, name_ur, category, qty
+    ['rice', 'Basmati Rice', 'باسمتی چاول', 'cat-grains', 250],
+    ['flour', 'Wheat Flour', 'آٹا', 'cat-grains', 180],
+    ['sugar', 'Sugar', 'چینی', 'cat-grocery', 60],
+    ['salt', 'Salt', 'نمک', 'cat-spices', 20],
+    ['oil', 'Cooking Oil', 'کھانے کا تیل', 'cat-oil', 30],
+    ['ghee', 'Ghee', 'گھی', 'cat-oil', 15],
+    ['chicken', 'Chicken', 'چکن', 'cat-meat', 50],
+    ['mash', 'Mash Lentils', 'ماش', 'cat-pulses', 40],
+    ['masoor', 'Masoor Lentils', 'مسور', 'cat-pulses', 45],
+    ['chana', 'Chana Lentils', 'چنے کی دال', 'cat-pulses', 35],
+    ['onion', 'Onion', 'پیاز', 'cat-veg', 40],
+    ['tomato', 'Tomato', 'ٹماٹر', 'cat-veg', 30],
+    ['potato', 'Potato', 'آلو', 'cat-veg', 60],
+    ['egg', 'Eggs', 'انڈے', 'cat-dairy', 20],
+    ['tea', 'Tea', 'چائے', 'cat-bev', 10],
+    ['milk', 'Milk', 'دودھ', 'cat-dairy', 50],
+  ];
+  const unitFor: Record<string, string> = {
+    rice: 'u-kg', flour: 'u-kg', sugar: 'u-kg', salt: 'u-kg',
+    oil: 'u-l', ghee: 'u-kg', chicken: 'u-kg', mash: 'u-kg', masoor: 'u-kg',
+    chana: 'u-kg', onion: 'u-kg', tomato: 'u-kg', potato: 'u-kg',
+    egg: 'u-doz', tea: 'u-kg', milk: 'u-l',
+  };
+  const idMap = new Map<string, string>();
+  for (const [key, name, nameUr, cat, qty] of samples) {
+    const id = `sample-${key}`;
+    idMap.set(key, id);
+    await exec(
+      `insert or ignore into items(id,name,name_ur,category_id,unit_id,min_stock,preferred_stock,pack_factor,created_at)
+       values(?,?,?,?,?,?,?,1,?)`,
+      [id, name, nameUr, cat, unitFor[key] ?? 'u-kg', Math.round(qty * 0.15), qty, new Date().toISOString()]);
+    await insertMovement({
+      id: `sample-${key}-open`, item_id: id, warehouse_id: wh,
+      type: 'opening', qty, ref_type: 'sample', ref_id: 'sample',
+      note: 'Opening stock (sample)', occurred_at: new Date().toISOString(),
+    });
+  }
+  const dishes: [string, string, string, number, [string, number][]][] = [
+    ['Chicken Pulao', 'چکن پلاؤ', 'lunch', 100, [['rice', 12], ['chicken', 15], ['oil', 3], ['onion', 4], ['tomato', 3]]],
+    ['Daal Chawal', 'دال چاول', 'lunch', 100, [['rice', 10], ['masoor', 4], ['oil', 2], ['onion', 2], ['tomato', 2]]],
+    ['Chicken Karahi', 'چکن کڑاہی', 'dinner', 100, [['chicken', 18], ['oil', 3], ['onion', 5], ['tomato', 4], ['ghee', 1]]],
+    ['Paratha & Chana', 'پراٹھا چنے', 'breakfast', 100, [['flour', 9], ['oil', 1.5], ['chana', 3], ['onion', 1], ['salt', 0.2]]],
+  ];
+  for (const [name, nameUr, mtype, servings, ings] of dishes) {
+    const rid = `sample-r-${name.replace(/\W+/g, '-').toLowerCase()}`;
+    await recipeCreate({
+      id: rid, name, name_ur: nameUr, meal_type: mtype, base_servings: servings,
+      ingredients: ings.map(([k, q]) => ({ item_id: idMap.get(k)!, qty: q })),
+    });
+  }
+  notifyDbChange();
 }
