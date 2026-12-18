@@ -21,6 +21,24 @@ npx expo start
 
 Scan the QR code with Expo Go, or press `a` for an Android emulator.
 
+### Android emulator + Expo Go (verified workflow)
+
+```bash
+# one-time per emulator boot
+adb reverse tcp:8081 tcp:8081   # device -> Metro
+adb reverse tcp:4000 tcp:4000   # device -> API (only needed with .env localhost URL)
+
+# then open the project URL inside Expo Go
+adb shell am start -a android.intent.action.VIEW -d "exp://localhost:8081"
+```
+
+If `10.0.2.2:4000` is unreachable (firewall), put
+`EXPO_PUBLIC_API_URL=http://localhost:4000` in `mobile/.env` — Metro picks it up
+on restart and `adb reverse tcp:4000` carries the traffic.
+
+`npx expo run:android` builds a standalone dev-client APK instead; the first
+build downloads the Android NDK (~2 GB) so it is slow on first run.
+
 ## API base URL
 
 Resolution order:
@@ -31,7 +49,7 @@ Resolution order:
 
 | Device | Value |
 |---|---|
-| Android emulator | `http://10.0.2.2:4000` (default, already works) |
+| Android emulator | `http://10.0.2.2:4000` (default) — or `http://localhost:4000` + `adb reverse tcp:4000 tcp:4000` if the firewall blocks `10.0.2.2` |
 | Physical device (same Wi-Fi) | `http://<your-PC-LAN-IP>:4000` |
 | iOS simulator | `http://localhost:4000` |
 

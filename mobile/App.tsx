@@ -80,10 +80,8 @@ function Tabs() {
 
 function Root() {
   const { token, ready } = useAuth();
-  const [dbReady, setDbReady] = useState(false);
-  useEffect(() => { initDb().then(() => setDbReady(true)); }, []);
 
-  if (!ready || !dbReady) {
+  if (!ready) {
     return (
       <View style={{ flex: 1, backgroundColor: colors.primaryDark, alignItems: 'center', justifyContent: 'center' }}>
         <Ionicons name="restaurant" size={64} color="#fff" />
@@ -144,7 +142,36 @@ const b = StyleSheet.create({
   text: { color: '#fff', fontWeight: '700', fontSize: 12, marginLeft: 6 },
 });
 
+function Splash() {
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.primaryDark, alignItems: 'center', justifyContent: 'center' }}>
+      <Ionicons name="restaurant" size={64} color="#fff" />
+      <Text style={{ color: '#fff', fontSize: 24, fontWeight: '800', marginTop: 12 }}>Mess Manager</Text>
+      <Text style={{ color: 'rgba(255,255,255,0.7)', marginTop: 4 }}>Loading…</Text>
+    </View>
+  );
+}
+
 export default function App() {
+  // Providers query SQLite on mount — the DB must exist before they render.
+  const [dbReady, setDbReady] = useState(false);
+  const [dbError, setDbError] = useState<string | null>(null);
+  useEffect(() => {
+    initDb()
+      .then(() => setDbReady(true))
+      .catch(e => { console.error('initDb failed', e); setDbError(String(e)); setDbReady(true); });
+  }, []);
+
+  if (!dbReady) return <Splash />;
+  if (dbError) {
+    return (
+      <View style={{ flex: 1, backgroundColor: colors.primaryDark, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+        <Text style={{ color: '#fff', fontSize: 18, fontWeight: '800' }}>Database failed to open</Text>
+        <Text style={{ color: 'rgba(255,255,255,0.8)', marginTop: 8, textAlign: 'center' }}>{dbError}</Text>
+      </View>
+    );
+  }
+
   return (
     <SafeAreaProvider>
       <AuthProvider>
