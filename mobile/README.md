@@ -32,27 +32,41 @@ The app needs **no API server** — it is fully self-contained.
 
 ## Building a standalone APK
 
-Local build (requires JDK 17+ and Android SDK):
+Local build works, but this machine needed three environment fixes (all
+already applied — see notes below):
 
 ```bash
 JAVA_HOME="C:\Program Files\Android\Android Studio\jbr" \
-ANDROID_HOME="$LOCALAPPDATA/Android/Sdk" \
-npx expo run:android --variant release
+ANDROID_HOME="C:\AndroidSDK" \
+cd android && ./gradlew app:assembleRelease
 ```
 
-The produced APK is at `android/app/build/outputs/apk/release/`.
+The produced APK is at `android/app/build/outputs/apk/release/app-release.apk`.
 
-> Note: on this machine the local Gradle build currently fails in the
-> react-native-screens/expo-modules-core C++ link step (`std::__ndk1` symbols
-> unresolved) — an NDK/CMake toolchain issue in the local SDK, not app code.
-> The reliable path is a cloud build:
+### Local-build fixes applied on this machine
+
+1. **SDK junction**: `C:\AndroidSDK` → `%LOCALAPPDATA%\Android\Sdk`.
+   The Windows username contains a space ("Abu Bakar"), which made CMake
+   emit 8.3 short paths (`CLANG_~1.EXE`) for the NDK compiler. clang decides
+   C vs C++ driver mode from argv[0], so `CLANG_~1.EXE` was treated as the C
+   driver and never linked libc++ (`std::__ndk1` undefined symbols). A
+   space-free SDK path fixes this.
+2. **NDK toolchain**: `ndk/27.1.12297006/build/cmake/android.toolchain.cmake`
+   was patched to default `ANDROID_USE_LEGACY_TOOLCHAIN_FILE` to `false`
+   (backup: `android.toolchain.cmake.bak`), so CMake's Android-Common module
+   applies `-stdlib=libc++` instead of relying on the legacy flag path.
+3. **Ninja 1.12.1**: copied over `cmake/*/bin/ninja.exe` in the SDK — the
+   bundled 1.10.2 fails on object paths >260 chars (long-path support).
+4. **Build from a space/short path**: the project was copied to `C:\proj\mobile`
+   (no spaces, short root) because the username path also produced over-long
+   mirrored object paths under `node_modules/**/.cxx`. Re-copy after changes:
+   `robocopy <mobile> C:\proj\mobile /E /XD .git .cxx .gradle`
+
+Alternative: cloud build (needs a free Expo account):
 
 ```bash
 npx eas-cli@latest build --platform android --profile preview
 ```
-
-(EAS needs a free Expo account; no `eas.json` is required for a preview APK —
-add one with `"preview": {"android": {"buildType": "apk"}}` if prompted.)
 
 ## Architecture
 
