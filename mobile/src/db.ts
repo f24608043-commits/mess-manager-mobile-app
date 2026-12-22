@@ -1030,58 +1030,188 @@ export async function itemMovements(itemId: string, limit = 200) {
 export async function loadSampleData() {
   const existing = await get<{ n: number }>(`select count(*) n from items`);
   if (existing && Number(existing.n) > 0) return;
+  
   const wh = await defaultWarehouseId();
-  const samples: [string, string, string, string, number][] = [
-    // id-suffix, name, name_ur, category, qty
-    ['rice', 'Basmati Rice', 'باسمتی چاول', 'cat-grains', 250],
-    ['flour', 'Wheat Flour', 'آٹا', 'cat-grains', 180],
-    ['sugar', 'Sugar', 'چینی', 'cat-grocery', 60],
-    ['salt', 'Salt', 'نمک', 'cat-spices', 20],
-    ['oil', 'Cooking Oil', 'کھانے کا تیل', 'cat-oil', 30],
-    ['ghee', 'Ghee', 'گھی', 'cat-oil', 15],
-    ['chicken', 'Chicken', 'چکن', 'cat-meat', 50],
-    ['mash', 'Mash Lentils', 'ماش', 'cat-pulses', 40],
-    ['masoor', 'Masoor Lentils', 'مسور', 'cat-pulses', 45],
-    ['chana', 'Chana Lentils', 'چنے کی دال', 'cat-pulses', 35],
-    ['onion', 'Onion', 'پیاز', 'cat-veg', 40],
-    ['tomato', 'Tomato', 'ٹماٹر', 'cat-veg', 30],
-    ['potato', 'Potato', 'آلو', 'cat-veg', 60],
-    ['egg', 'Eggs', 'انڈے', 'cat-dairy', 20],
-    ['tea', 'Tea', 'چائے', 'cat-bev', 10],
-    ['milk', 'Milk', 'دودھ', 'cat-dairy', 50],
+  
+  // GRAINS (اناج)
+  const grains: [string, string, string, string, number, string][] = [
+    ['rice', 'Rice', 'چاول', 'cat-grains', 180, 'u-kg'],
+    ['wheat-flour', 'Wheat Flour (Aata)', 'آٹا', 'cat-grains', 192, 'u-kg'],
+    ['maize-flour', 'Maize Flour', 'مکئی کا آٹا', 'cat-grains', 2, 'u-kg'],
+    ['yellow-maize', 'Yellow Maize', 'پیلا مکئی', 'cat-grains', 15, 'u-pkt'],
+    ['chickpea-flour', 'Chickpea Flour (Besan)', 'بیسن', 'cat-grains', 11, 'u-pkt'],
+    ['millet', 'Millet (Bajra)', 'باجرا', 'cat-grains', 500, 'u-kg'],
+    ['wheat-chaff', 'Wheat Chaff', 'گھوں کا بھوسہ', 'cat-grains', 1200, 'u-kg'],
+    ['oil', 'Cooking Oil', 'تیل', 'cat-oil', 45, 'u-l'],
+    ['salt', 'Salt', 'نمک', 'cat-spices', 1, 'u-bag'],
+    ['sugar', 'Sugar', 'چینی', 'cat-grocery', 50, 'u-kg'],
+    ['lentils', 'Lentils', 'دال', 'cat-pulses', 50, 'u-kg'],
   ];
-  const unitFor: Record<string, string> = {
-    rice: 'u-kg', flour: 'u-kg', sugar: 'u-kg', salt: 'u-kg',
-    oil: 'u-l', ghee: 'u-kg', chicken: 'u-kg', mash: 'u-kg', masoor: 'u-kg',
-    chana: 'u-kg', onion: 'u-kg', tomato: 'u-kg', potato: 'u-kg',
-    egg: 'u-doz', tea: 'u-kg', milk: 'u-l',
-  };
+
+  // SPICES (مصالحے)
+  const spices: [string, string, string, string, number, string][] = [
+    ['red-chili', 'Red Chili', 'لال مرچ', 'cat-spices', 451, 'u-pkt'],
+    ['black-pepper', 'Black Pepper', 'کالی مرچ', 'cat-spices', 55, 'u-pkt'],
+    ['green-chili', 'Green Chili', 'ہری مرچ', 'cat-spices', 25, 'u-pkt'],
+    ['cumin', 'Cumin (Zeera)', 'زیرہ', 'cat-spices', 40, 'u-pkt'],
+    ['fenugreek', 'Fenugreek (Methi)', 'میتھی', 'cat-spices', 50, 'u-pkt'],
+    ['turmeric', 'Turmeric (Haldi)', 'ہلدی', 'cat-spices', 80, 'u-pkt'],
+    ['mixed-spices', 'Mixed Spices (Garam Masala)', 'گرم مصالحہ', 'cat-spices', 600, 'u-pkt'],
+    ['coriander', 'Coriander (Dhania)', 'دھنیا', 'cat-spices', 110, 'u-pkt'],
+    ['bay-leaf', 'Bay Leaf (Tez Patta)', 'تہ پتہ', 'cat-spices', 50, 'u-pkt'],
+    ['cardamom', 'Cardamom (Elaichi)', 'ایلاچی', 'cat-spices', 9, 'u-pkt'],
+    ['ginger', 'Ginger (Adrak)', 'ادرک', 'cat-spices', 8, 'u-pkt'],
+    ['garlic', 'Garlic (Lehsan)', 'لہسن', 'cat-spices', 5, 'u-pkt'],
+    ['nutmeg', 'Nutmeg (Jaifal)', 'جائفال', 'cat-spices', 1, 'u-pkt'],
+    ['cloves', 'Cloves (Long)', 'لونگ', 'cat-spices', 5, 'u-pkt'],
+    ['cinnamon', 'Cinnamon (Dar Chini)', 'دار چینی', 'cat-spices', 1, 'u-pkt'],
+    ['star-anise', 'Star Anise (Badiyan)', 'بادیان', 'cat-spices', 1, 'u-pkt'],
+    ['mace', 'Mace (Jaitri)', 'جیتری', 'cat-spices', 2, 'u-pkt'],
+  ];
+
+  // BEANS (دالیں)
+  const beans: [string, string, string, string, number, string][] = [
+    ['chickpeas', 'Chickpeas (Chana)', 'چنے', 'cat-pulses', 375, 'u-kg'],
+    ['black-chickpeas', 'Black Chickpeas (Kale Chane)', 'کالے چنے', 'cat-pulses', 50, 'u-kg'],
+    ['toor-dal', 'Toor Dal', 'تور دال', 'cat-pulses', 300, 'u-kg'],
+    ['masoor-dal', 'Masoor Dal', 'مسور دال', 'cat-pulses', 400, 'u-kg'],
+    ['moong-dal', 'Moong Dal', 'مونگ دال', 'cat-pulses', 125, 'u-kg'],
+    ['urad-dal', 'Urad Dal', 'اوراد دال', 'cat-pulses', 150, 'u-kg'],
+    ['rajma', 'Rajma (Kidney Beans)', 'راجماش', 'cat-pulses', 100, 'u-kg'],
+    ['lobia', 'Lobia', 'لوبیا', 'cat-pulses', 350, 'u-kg'],
+    ['white-chickpeas', 'White Chickpeas (Kabuli Chana)', 'کابلی چنے', 'cat-pulses', 6, 'u-kg'],
+    ['masoor-sabut', 'Sabut Masoor', 'ثابت مسور', 'cat-pulses', 11, 'u-kg'],
+    ['chana-dal', 'Chana Dal', 'چنا دال', 'cat-pulses', 1, 'u-kg'],
+    ['soybean', 'Soybean', 'سویا بین', 'cat-pulses', 2, 'u-kg'],
+    ['moth', 'Moth', 'موٹھ', 'cat-pulses', 5, 'u-kg'],
+    ['urad-sabut', 'Sabut Urad', 'ثابت اوراد', 'cat-pulses', 14, 'u-kg'],
+    ['chickpea-flour-dal', 'Chickpea Flour (Besan)', 'بیسن', 'cat-pulses', 2, 'u-kg'],
+  ];
+
+  // OTHER ITEMS (دیگر اشیاء)
+  const other: [string, string, string, string, number, string][] = [
+    ['rice-other', 'Rice', 'چاول', 'cat-grocery', 125, 'u-kg'],
+    ['onion', 'Onion', 'پیاز', 'cat-veg', 75, 'u-kg'],
+    ['potato', 'Potato', 'آلو', 'cat-veg', 100, 'u-kg'],
+    ['egg', 'Eggs', 'انڈے', 'cat-dairy', 50, 'u-pc'],
+    ['tea', 'Tea', 'چائے', 'cat-bev', 10, 'u-kg'],
+    ['soap', 'Soap', 'صابن', 'cat-other', 1, 'u-ctn'],
+    ['tape', 'Tape', 'ٹیپ', 'cat-other', 5, 'u-pkt'],
+    ['tape-roll', 'Tape Roll', 'ٹیپ رول', 'cat-other', 2, 'u-pc'],
+    ['milk-powder', 'Milk Powder', 'دودھ پاؤڈر', 'cat-dairy', 200, 'u-g'],
+    ['detergent', 'Detergent', 'صابن پاؤڈر', 'cat-other', 30, 'u-pkt'],
+    ['bucket', 'Bucket', 'بالٹی', 'cat-other', 20, 'u-pc'],
+    ['jug', 'Jug', 'گھڑا', 'cat-other', 2, 'u-pc'],
+    ['mug', 'Mug', 'مگ', 'cat-other', 20, 'u-pc'],
+    ['glass', 'Glass', 'گلاس', 'cat-other', 10, 'u-pc'],
+    ['plate', 'Plate', 'پلیٹ', 'cat-other', 1, 'u-pkt'],
+    ['spoon', 'Spoon', 'چمچ', 'cat-other', 1, 'u-pkt'],
+    ['tape-2', 'Tape', 'ٹیپ', 'cat-other', 1, 'u-pkt'],
+  ];
+
+  const allItems = [...grains, ...spices, ...beans, ...other];
   const idMap = new Map<string, string>();
-  for (const [key, name, nameUr, cat, qty] of samples) {
-    const id = `sample-${key}`;
+  
+  for (const [key, name, nameUr, cat, qty, unit] of allItems) {
+    const id = `item-${key}`;
     idMap.set(key, id);
     await exec(
       `insert or ignore into items(id,name,name_ur,category_id,unit_id,min_stock,preferred_stock,pack_factor,created_at)
        values(?,?,?,?,?,?,?,1,?)`,
-      [id, name, nameUr, cat, unitFor[key] ?? 'u-kg', Math.round(qty * 0.15), qty, new Date().toISOString()]);
+      [id, name, nameUr, cat, unit, Math.round(qty * 0.15), qty, new Date().toISOString()]);
     await insertMovement({
-      id: `sample-${key}-open`, item_id: id, warehouse_id: wh,
+      id: `${id}-open`, item_id: id, warehouse_id: wh,
       type: 'opening', qty, ref_type: 'sample', ref_id: 'sample',
-      note: 'Opening stock (sample)', occurred_at: new Date().toISOString(),
+      note: 'Opening stock', occurred_at: new Date().toISOString(),
     });
   }
-  const dishes: [string, string, string, number, [string, number][]][] = [
-    ['Chicken Pulao', 'چکن پلاؤ', 'lunch', 100, [['rice', 12], ['chicken', 15], ['oil', 3], ['onion', 4], ['tomato', 3]]],
-    ['Daal Chawal', 'دال چاول', 'lunch', 100, [['rice', 10], ['masoor', 4], ['oil', 2], ['onion', 2], ['tomato', 2]]],
-    ['Chicken Karahi', 'چکن کڑاہی', 'dinner', 100, [['chicken', 18], ['oil', 3], ['onion', 5], ['tomato', 4], ['ghee', 1]]],
-    ['Paratha & Chana', 'پراٹھا چنے', 'breakfast', 100, [['flour', 9], ['oil', 1.5], ['chana', 3], ['onion', 1], ['salt', 0.2]]],
+
+  // Weekly Menu Recipes
+  const recipes: [string, string, string, number, [string, number][]][] = [
+    // Monday
+    ['Potato Egg Bhujia', 'آلو انڈے کی بھجیا', 'breakfast', 100, [['potato', 15], ['egg', 10], ['oil', 2], ['onion', 3], ['salt', 0.3], ['red-chili', 0.1]]],
+    ['Potato Carrot', 'آلو گاجر', 'lunch', 100, [['potato', 20], ['onion', 5], ['oil', 3], ['salt', 0.3], ['turmeric', 0.2]]],
+    ['Haleem', 'حلیم', 'dinner', 100, [['wheat-flour', 8], ['chickpeas', 5], ['lentils', 3], ['oil', 4], ['onion', 5], ['garlic', 0.5], ['ginger', 0.5], ['mixed-spices', 0.3]]],
+    
+    // Tuesday
+    ['Black Chickpeas', 'کالے چنے', 'breakfast', 100, [['black-chickpeas', 10], ['onion', 3], ['oil', 2], ['salt', 0.3], ['red-chili', 0.2]]],
+    ['Potato Spinach', 'آلو پالک', 'lunch', 100, [['potato', 15], ['onion', 4], ['oil', 3], ['salt', 0.3], ['turmeric', 0.2]]],
+    ['Chickpea Rice', 'چنے والے چاول', 'dinner', 100, [['rice', 12], ['chickpeas', 6], ['oil', 3], ['onion', 4], ['salt', 0.3], ['cumin', 0.2]]],
+    
+    // Wednesday
+    ['Milk Baqar Khani', 'دودھ باقرخانی', 'breakfast', 100, [['milk-powder', 20], ['wheat-flour', 5], ['sugar', 5], ['oil', 1]]],
+    ['Potato Chicken', 'آلو چکن', 'lunch', 100, [['potato', 15], ['onion', 5], ['oil', 3], ['salt', 0.3], ['turmeric', 0.2], ['red-chili', 0.2]]],
+    ['Moong Masoor Dal', 'مونگ مسور دال', 'dinner', 100, [['moong-dal', 4], ['masoor-dal', 4], ['oil', 2], ['onion', 3], ['salt', 0.3], ['turmeric', 0.2]]],
+    
+    // Thursday
+    ['Chicken Chickpeas', 'چکن چنے', 'breakfast', 100, [['chickpeas', 8], ['onion', 4], ['oil', 3], ['salt', 0.3], ['red-chili', 0.2]]],
+    ['Karhi Pakora', 'کڑھی پکوڑا', 'lunch', 100, [['chickpea-flour', 5], ['onion', 3], ['oil', 3], ['salt', 0.3], ['turmeric', 0.2]]],
+    ['Sabut Masoor', 'ثابت مسور', 'dinner', 100, [['masoor-sabut', 6], ['oil', 2], ['onion', 3], ['salt', 0.3], ['red-chili', 0.2]]],
+    
+    // Friday
+    ['Tea Rusk', 'چائے رسک', 'breakfast', 100, [['tea', 2], ['sugar', 3], ['milk-powder', 10]]],
+    ['Chicken Biryani', 'چکن بریانی', 'lunch', 100, [['rice', 15], ['onion', 6], ['oil', 4], ['salt', 0.5], ['mixed-spices', 0.5], ['red-chili', 0.3]]],
+    ['Dal Pumpkin', 'دال کدو', 'dinner', 100, [['toor-dal', 5], ['onion', 4], ['oil', 2], ['salt', 0.3], ['turmeric', 0.2]]],
+    
+    // Saturday
+    ['Shahi Chickpeas', 'شاہی چنے', 'breakfast', 100, [['chickpeas', 10], ['onion', 4], ['oil', 3], ['salt', 0.3], ['mixed-spices', 0.3]]],
+    ['Spinach Turnips', 'پالک شلجم', 'lunch', 100, [['onion', 5], ['oil', 3], ['salt', 0.3], ['turmeric', 0.2]]],
+    ['Karhi Pakora', 'کڑھی پکوڑا', 'dinner', 100, [['chickpea-flour', 5], ['onion', 3], ['oil', 3], ['salt', 0.3], ['turmeric', 0.2]]],
+    
+    // Sunday
+    ['Dal Rice', 'دال چاول', 'breakfast', 100, [['rice', 10], ['toor-dal', 5], ['oil', 2], ['onion', 3], ['salt', 0.3]]],
+    ['Rajma', 'راجماش', 'lunch', 100, [['rajma', 8], ['onion', 4], ['oil', 2], ['salt', 0.3], ['red-chili', 0.2]]],
+    ['Potato Mutton', 'آلو مٹن', 'dinner', 100, [['potato', 15], ['onion', 5], ['oil', 3], ['salt', 0.3], ['turmeric', 0.2], ['red-chili', 0.2]]],
   ];
-  for (const [name, nameUr, mtype, servings, ings] of dishes) {
-    const rid = `sample-r-${name.replace(/\W+/g, '-').toLowerCase()}`;
-    await recipeCreate({
-      id: rid, name, name_ur: nameUr, meal_type: mtype, base_servings: servings,
-      ingredients: ings.map(([k, q]) => ({ item_id: idMap.get(k)!, qty: q })),
-    });
+
+  const recipeIdMap = new Map<string, string>();
+  for (const [name, nameUr, mtype, servings, ings] of recipes) {
+    const rid = `recipe-${name.replace(/\W+/g, '-').toLowerCase()}`;
+    recipeIdMap.set(name, rid);
+    // Check if recipe already exists
+    const existing = await get<any>(`select id from recipes where id=?`, [rid]);
+    if (!existing) {
+      await recipeCreate({
+        id: rid, name, name_ur: nameUr, meal_type: mtype, base_servings: servings,
+        ingredients: ings.map(([k, q]) => ({ item_id: idMap.get(k)!, qty: q })),
+      });
+    }
   }
+
+  // Weekly Meal Plans (starting from a reference date)
+  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const mealTypes = ['breakfast', 'lunch', 'dinner'];
+  const recipeNames = [
+    ['Potato Egg Bhujia', 'Potato Carrot', 'Haleem'],
+    ['Black Chickpeas', 'Potato Spinach', 'Chickpea Rice'],
+    ['Milk Baqar Khani', 'Potato Chicken', 'Moong Masoor Dal'],
+    ['Chicken Chickpeas', 'Karhi Pakora', 'Sabut Masoor'],
+    ['Tea Rusk', 'Chicken Biryani', 'Dal Pumpkin'],
+    ['Shahi Chickpeas', 'Spinach Turnips', 'Karhi Pakora'],
+    ['Dal Rice', 'Rajma', 'Potato Mutton'],
+  ];
+
+  const startDate = new Date();
+  startDate.setDate(startDate.getDate() - startDate.getDay() + 1); // Start from Monday
+
+  for (let dayIdx = 0; dayIdx < 7; dayIdx++) {
+    const date = new Date(startDate);
+    date.setDate(date.getDate() + dayIdx);
+    const dateStr = date.toISOString().slice(0, 10);
+    
+    for (let mealIdx = 0; mealIdx < 3; mealIdx++) {
+      const recipeName = recipeNames[dayIdx][mealIdx];
+      const recipeId = recipeIdMap.get(recipeName);
+      if (recipeId) {
+        await planCreate({
+          meal_date: dateStr,
+          meal_type: mealTypes[mealIdx],
+          expected_people: 100,
+          dishes: [{ recipe_id: recipeId }],
+        });
+      }
+    }
+  }
+
   notifyDbChange();
 }

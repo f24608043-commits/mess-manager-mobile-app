@@ -305,8 +305,8 @@ export function ItemDetailScreen({ route }: any) {
       <SectionTitle>{t('quickActions')}</SectionTitle>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
         {([
-          ['NewReceipt', 'download-outline', t('receive'), colors.primary],
-          ['NewIssue', 'arrow-up-outline', t('issue'), colors.blue],
+          ['ReceiptForm', 'download-outline', t('receive'), colors.primary],
+          ['IssueForm', 'arrow-up-outline', t('issue'), colors.blue],
           ['WastageForm', 'trash-outline', t('wastage'), colors.orange],
           ['VerifyStock', 'checkbox-outline', t('verify'), colors.primaryDark],
           ['ItemForm', 'create-outline', t('edit'), colors.muted],

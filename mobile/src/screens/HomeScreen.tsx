@@ -1,18 +1,53 @@
-import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ScrollView } from 'react-native';
+import React, { useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, ScrollView, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigation } from '@react-navigation/native';
 import { useQuery } from '../hooks';
-import { all, get } from '../db';
+import { all, get, planDishes, mealRequirements, mealIssue, defaultWarehouseId } from '../db';
 import { useLang } from '../i18n';
 import { colors, num, qty as fmtQty, greeting, todayLabel, today, fmtDateTime } from '../theme';
-import { Card, Row, Muted, SectionTitle, Badge, Loading, Empty } from '../components';
+import { Card, Row, Muted, SectionTitle, Badge, Loading, Empty, Btn } from '../components';
 
 // ================= Dashboard =================
 export default function HomeScreen() {
   const nav = useNavigation<any>();
   const { t } = useLang();
   const d = today();
+  const [preparing, setPreparing] = useState<string | null>(null);
+
+  const prepareMeal = async (planId: string, mealType: string, dishName: string) => {
+    setPreparing(planId);
+    try {
+      const dishes = await planDishes(planId);
+      const reqs = await mealRequirements(
+        dishes.map(d => ({ recipe_id: d.recipe_id, custom_name: d.custom_name })),
+        100,
+        await defaultWarehouseId()
+      );
+      
+      const hasShortage = reqs.some(r => r.shortage > 0.01);
+      if (hasShortage) {
+        const shortItems = reqs.filter(r => r.shortage > 0.01).map(r => `${r.name}: need ${fmtQty(r.required)}, have ${fmtQty(r.available)}`).join('\n');
+        Alert.alert('Insufficient Stock', `Missing items:\n${shortItems}`);
+        setPreparing(null);
+        return;
+      }
+
+      await mealIssue({
+        name: dishName,
+        meal_date: d,
+        meal_type: mealType,
+        planned_servings: 100,
+        dishes: dishes.map(d => ({ recipe_id: d.recipe_id, custom_name: d.custom_name })),
+        ingredients: reqs.map(r => ({ item_id: r.item_id, qty: r.required })),
+      });
+      Alert.alert('Meal Prepared', `Stock deducted for ${dishName}`);
+    } catch (e: any) {
+      Alert.alert('Error', String(e.message || e));
+    } finally {
+      setPreparing(null);
+    }
+  };
 
   const stats = useQuery<any>(async () => {
     const total = await get<{ n: number }>(`select count(*) n from items where is_active=1`);
@@ -108,8 +143,8 @@ export default function HomeScreen() {
     <ScrollView style={{ flex: 1, backgroundColor: colors.bg }} contentContainerStyle={{ paddingBottom: 30 }}>
       <View style={hs.top}>
         <View style={{ flex: 1 }}>
-          <Text style={hs.appName}>{t('appName')}</Text>
-          <Text style={hs.greet}>{t('greeting')}</Text>
+          <Text style={hs.appName}>Mess Stock Manager</Text>
+          <Text style={hs.greet}>{greeting()}</Text>
           <Muted style={{ color: 'rgba(255,255,255,0.75)' }}>{todayLabel()}</Muted>
         </View>
         <TouchableOpacity style={hs.gear} onPress={() => nav.navigate('Settings')}>
@@ -166,16 +201,27 @@ export default function HomeScreen() {
         </View>
         <Card>
           {(todaysPlans.data ?? []).length ? (todaysPlans.data ?? []).map((p: any) => (
-            <Row key={p.id} style={{ justifyContent: 'space-between', paddingVertical: 6 }}>
+            <Row key={p.id} style={{ justifyContent: 'space-between', paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border }}>
               <View style={{ flex: 1 }}>
                 <Text style={{ fontWeight: '700', color: colors.text, textTransform: 'capitalize' }}>
                   {p.meal_type} — {p.dishes ?? p.notes ?? 'Meal'}
                 </Text>
                 <Muted>{p.expected_people ? `${p.expected_people} ${t('servings')}` : ''} {p.status ? `· ${p.status}` : ''}</Muted>
               </View>
-              <Badge text={(p.status ?? 'planned').toUpperCase()}
-                color={p.status === 'completed' ? '#fff' : p.status === 'cooking' ? '#fff' : colors.primaryDark}
-                bg={p.status === 'completed' ? colors.primary : p.status === 'cooking' ? colors.orange : colors.primaryLight} />
+              {p.status !== 'completed' && p.status !== 'cooking' ? (
+                <TouchableOpacity 
+                  onPress={() => prepareMeal(p.id, p.meal_type, p.dishes ?? 'Meal')}
+                  disabled={preparing === p.id}
+                  style={{ marginLeft: 8, paddingHorizontal: 12, paddingVertical: 6, backgroundColor: colors.primary, borderRadius: 8 }}>
+                  <Text style={{ color: '#fff', fontWeight: '700', fontSize: 12 }}>
+                    {preparing === p.id ? '...' : 'Prepare'}
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <Badge text={(p.status ?? 'planned').toUpperCase()}
+                  color={p.status === 'completed' ? '#fff' : p.status === 'cooking' ? '#fff' : colors.primaryDark}
+                  bg={p.status === 'completed' ? colors.primary : p.status === 'cooking' ? colors.orange : colors.primaryLight} />
+              )}
             </Row>
           )) : <Empty text={`No meals planned for ${d}`} />}
         </Card>

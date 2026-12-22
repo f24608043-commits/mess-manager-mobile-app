@@ -1,19 +1,21 @@
-// Mess Manager — design tokens & helpers
+// Mess Stock Manager — Islamic theme design tokens
 export const colors = {
-  primary: '#087344',
-  primaryDark: '#064431',
-  primaryLight: '#E4F2EA',
-  bg: '#F5F8F5',
+  primary: '#0D5C3E', // Islamic Green
+  primaryDark: '#073D28',
+  primaryLight: '#E8F5E9',
+  bg: '#FAFAF5', // Warm cream background
   card: '#FFFFFF',
-  text: '#1B2B21',
-  muted: '#6B7B72',
-  border: '#E3E8E4',
-  orange: '#E8890C',
-  orangeBg: '#FDF1DE',
-  red: '#D64545',
-  redBg: '#FBE9E9',
-  blue: '#2B6CB0',
-  blueBg: '#E8F0F9',
+  text: '#1A2E1A',
+  muted: '#5A6B5A',
+  border: '#D4E0D4',
+  gold: '#C9A227', // Gold accent
+  goldBg: '#FDF8E8',
+  orange: '#D4880F',
+  orangeBg: '#FDF0D9',
+  red: '#B91C1C',
+  redBg: '#FEE2E2',
+  blue: '#1E40AF', // Deep blue
+  blueBg: '#DBEAFE',
   white: '#FFFFFF',
 };
 

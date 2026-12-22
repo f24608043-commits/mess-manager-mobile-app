@@ -38,7 +38,7 @@ export default function NotesScreen({ navigation }: any) {
   };
 
   return (
-    <Screen>
+    <Screen style={{ backgroundColor: colors.blueBg }}>
       <AppHeader title={t('notes')} />
       <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
         <View style={s.search}>
@@ -126,8 +126,20 @@ function NoteForm({ note, onClose }: { note: any | null; onClose: () => void }) 
 
   const save = async () => {
     if (!f.title.trim()) { setErr('Title is required'); return; }
-    const reminderIso = f.reminder_at.trim()
-      ? new Date(f.reminder_at.replace(' ', 'T')).toISOString() : null;
+    let reminderIso: string | null = null;
+    if (f.reminder_at.trim()) {
+      try {
+        const d = new Date(f.reminder_at.replace(' ', 'T'));
+        if (isNaN(d.getTime())) {
+          setErr('Invalid date format. Use YYYY-MM-DD HH:MM');
+          return;
+        }
+        reminderIso = d.toISOString();
+      } catch (e) {
+        setErr('Invalid date format. Use YYYY-MM-DD HH:MM');
+        return;
+      }
+    }
     const payload = {
       title: f.title.trim(), body: f.body || undefined, category: f.category,
       priority: f.priority, item_id: f.item_id ?? undefined,
@@ -169,8 +181,10 @@ function NoteForm({ note, onClose }: { note: any | null; onClose: () => void }) 
           <Picker label="Linked ration item (optional)" value={f.item_id}
             options={(items.data ?? []).map((i: any) => ({ id: i.id, label: i.name }))}
             onSelect={id => setF(p => ({ ...p, item_id: id }))} placeholder="None" />
-          <Field label="Reminder (YYYY-MM-DD HH:MM)" value={f.reminder_at}
-            onChange={v => setF(p => ({ ...p, reminder_at: v }))} placeholder="optional" />
+          <Field label="Reminder Date & Time" value={f.reminder_at}
+            onChange={v => setF(p => ({ ...p, reminder_at: v }))}
+            placeholder="Format: YYYY-MM-DD HH:MM (e.g., 2026-12-25 14:30)"
+            keyboard="default" />
           {f.photo_uri ? (
             <Image source={{ uri: f.photo_uri }} style={s.photo} resizeMode="cover" />
           ) : null}
