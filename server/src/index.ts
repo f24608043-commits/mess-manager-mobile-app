@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
+import websocket from '@fastify/websocket';
 import { migrate, pool } from './db.js';
 import { authRoutes } from './routes/auth.js';
 import { catalogRoutes } from './routes/catalog.js';
@@ -14,9 +15,62 @@ import { syncRoutes } from './routes/sync.js';
 
 const app = Fastify({ logger: true });
 
+// Store connected WebSocket clients by mess_id
+const clients = new Map<string, Set<any>>();
+
+export function broadcastToMess(messId: string, event: string, data: any) {
+  const messClients = clients.get(messId);
+  if (messClients) {
+    const message = JSON.stringify({ event, data });
+    messClients.forEach(client => {
+      try {
+        client.socket.send(message);
+      } catch (e) {
+        // Remove dead client
+        messClients.delete(client);
+      }
+    });
+  }
+}
+
 await app.register(cors, {
   origin: (process.env.CORS_ORIGINS || 'http://localhost:3000').split(','),
   credentials: true,
+});
+
+await app.register(websocket);
+
+// WebSocket endpoint for real-time sync
+app.register(async function (fastify) {
+  fastify.get('/ws', { websocket: true }, (connection, req) => {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const messId = url.searchParams.get('mess_id');
+
+    if (!messId) {
+      connection.socket.close();
+      return;
+    }
+
+    // Add client to mess group
+    if (!clients.has(messId)) {
+      clients.set(messId, new Set());
+    }
+    clients.get(messId)!.add(connection);
+
+    connection.socket.on('message', message => {
+      // Handle incoming messages if needed
+    });
+
+    connection.socket.on('close', () => {
+      const messClients = clients.get(messId);
+      if (messClients) {
+        messClients.delete(connection);
+        if (messClients.size === 0) {
+          clients.delete(messId);
+        }
+      }
+    });
+  });
 });
 
 app.setErrorHandler((err: any, req, reply) => {

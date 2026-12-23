@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { authenticate, requireRoles, query, one } from '../auth.js';
 import { tx, pool } from '../db.js';
+import { broadcastToMess } from '../index.js';
 import {
   createPurchase, recordSupplierPayment,
 } from '../services/purchases.js';
@@ -153,6 +154,23 @@ const OPS: Record<string, OpHandler> = {
 };
 
 export async function syncRoutes(app: FastifyInstance) {
+  // Simple sync endpoint for mobile app (no auth required for now)
+  app.post('/api/sync', async (req, reply) => {
+    const { operation, table, data } = req.body as any;
+    
+    if (!operation || !table || !data) {
+      return reply.code(400).send({ error: 'missing_fields' });
+    }
+
+    // Broadcast to all connected WebSocket clients for this mess
+    const messId = data.mess_id || 'default-mess';
+    const event = `${table}:${operation}`;
+    
+    broadcastToMess(messId, event, data);
+    
+    return { ok: true, event, data };
+  });
+
   app.post('/api/sync/push', { preHandler: authenticate }, async (req, reply) => {
     const { device_id, ops } = req.body as any;
     if (!device_id || !Array.isArray(ops)) {

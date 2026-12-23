@@ -1,5 +1,6 @@
 import * as SQLite from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
+import { syncService } from './sync';
 
 // ============================================================================
 // Masjid Mess Manager — local SQLite schema (offline-first, quantity-based)
@@ -481,6 +482,8 @@ export async function receiptCreate(r: {
     }
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('create', 'receipt', { id, ...r });
   return id;
 }
 
@@ -496,6 +499,8 @@ export async function receiptDelete(id: string) {
     await exec(`delete from receipts where id=?`, [id]);
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('delete', 'receipt', { id });
 }
 
 async function warehouseOfMovement(_refId: string): Promise<string | null> {
@@ -538,6 +543,8 @@ export async function issueCreate(i: {
     }
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('create', 'issue', { id, ...i });
   return id;
 }
 
@@ -553,6 +560,8 @@ export async function issueDelete(id: string) {
     await exec(`delete from stock_issues where id=?`, [id]);
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('delete', 'issue', { id });
 }
 
 // ---------- wastage ----------
@@ -657,6 +666,8 @@ export async function planCreate(p: {
     }
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('create', 'meal_plan', { id, ...p });
   return id;
 }
 
@@ -685,6 +696,8 @@ export async function planUpdate(id: string, p: {
     }
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('update', 'meal_plan', { id, ...p });
 }
 
 export async function planDelete(id: string) {
@@ -693,6 +706,8 @@ export async function planDelete(id: string) {
     await exec(`delete from meal_plans where id=?`, [id]);
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('delete', 'meal_plan', { id });
 }
 
 export async function planDishes(planId: string) {
@@ -841,6 +856,8 @@ export async function mealIssue(m: {
     }
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('create', 'meal', { id, ...m });
   return id;
 }
 
@@ -888,6 +905,8 @@ export async function mealComplete(mealId: string, p: {
     }
   });
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('update', 'meal', { id: mealId, ...p });
 }
 
 /** Delete a meal and reverse every stock effect it caused. */
@@ -940,6 +959,8 @@ export async function noteCreate(n: any) {
      n.item_id ?? null, n.ref_type ?? null, n.ref_id ?? null,
      n.reminder_at ?? null, n.photo_uri ?? null, now, now]);
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('create', 'note', { id, ...n });
   return id;
 }
 
@@ -959,11 +980,15 @@ export async function noteUpdate(id: string, n: any) {
       [...params, new Date().toISOString(), id]);
   }
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('update', 'note', { id, ...n });
 }
 
 export async function noteDelete(id: string) {
   await exec(`delete from notes where id=?`, [id]);
   notifyDbChange();
+  // Queue for sync
+  await syncService.queueChange('delete', 'note', { id });
 }
 
 // ---------- catalog helpers ----------

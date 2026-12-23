@@ -8,6 +8,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { initDb, settingGet } from './src/db';
+import { syncService } from './src/sync';
 import { LangProvider, useLang } from './src/i18n';
 import LockScreen from './src/LockScreen';
 import { colors } from './src/theme';
@@ -84,6 +85,10 @@ function Root() {
         setPinRequired(!!pin);
         setUnlocked(!pin);
         setDbReady(true);
+        
+        // Initialize sync service
+        const messName = await settingGet('mess_name').catch(() => 'default-mess');
+        syncService.setMessId(messName || 'default-mess');
       })
       .catch(e => { console.error('initDb failed', e); setDbError(String(e)); setDbReady(true); });
   }, []);
