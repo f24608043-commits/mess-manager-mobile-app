@@ -57,7 +57,7 @@ app.register(async function (fastify) {
     }
     clients.get(messId)!.add(connection);
 
-    connection.socket.on('message', message => {
+    connection.socket.on('message', (message: any) => {
       // Handle incoming messages if needed
     });
 
