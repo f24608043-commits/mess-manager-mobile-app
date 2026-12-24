@@ -53,11 +53,16 @@ class SyncService {
 
   connect() {
     if (this.isConnecting || this.ws) return;
+    if (!this.messId || this.messId === 'default-mess') {
+      console.log('Sync service: No valid mess ID, skipping connection');
+      return;
+    }
     
     this.isConnecting = true;
     
     try {
       const wsUrl = `${SERVER_URL.replace('http', 'ws')}/ws?mess_id=${encodeURIComponent(this.messId)}`;
+      console.log('Sync service: Connecting to', wsUrl);
       this.ws = new WebSocket(wsUrl);
       
       this.ws.onopen = () => {
@@ -70,30 +75,28 @@ class SyncService {
           const message: WebSocketMessage = JSON.parse(event.data);
           this.handleRemoteUpdate(message);
         } catch (e) {
-          console.error('Failed to parse WebSocket message', e);
+          // Silently ignore parse errors
         }
       };
       
       this.ws.onerror = (error) => {
-        console.error('WebSocket error', error);
+        // Silently ignore WebSocket errors to avoid UI noise
         this.isConnecting = false;
       };
       
       this.ws.onclose = () => {
-        console.log('WebSocket closed');
         this.ws = null;
         this.isConnecting = false;
         
-        // Reconnect after 5 seconds if still online
+        // Reconnect after 10 seconds if still online
         if (this.isOnline && !this.reconnectTimer) {
           this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
             this.connect();
-          }, 5000);
+          }, 10000);
         }
       };
     } catch (e) {
-      console.error('Failed to connect WebSocket', e);
       this.isConnecting = false;
     }
   }
