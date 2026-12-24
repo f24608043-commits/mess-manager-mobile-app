@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Modal, FlatList, TextInput, ScrollView, Alert } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Modal, FlatList, TextInput, ScrollView, Alert, DatePickerIOS } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigation } from '@react-navigation/native';
 import { randomUUID } from 'expo-crypto';
@@ -17,6 +17,7 @@ import {
   Badge, Picker, Field, Btn, ErrorBox, Confirm, AppHeader,
 } from '../components';
 import * as db from '../db';
+import { Platform } from 'react-native';
 
 const MEAL_TYPES = ['breakfast', 'lunch', 'dinner', 'tea', 'snacks', 'event'];
 
@@ -62,6 +63,7 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
   const [showForm, setShowForm] = useState(false);
   const [editPlan, setEditPlan] = useState<any | null>(null);
   const [view, setView] = useState<'day' | 'week'>('day');
+  const [showDatePicker, setShowDatePicker] = useState(false);
 
   const plans = useQuery<any[]>(() =>
     all(`select * from meal_plans where meal_date=? order by meal_type`, [date]), [date]);
@@ -97,7 +99,7 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
         <TouchableOpacity onPress={() => setDate(addDays(date, -1))} style={s.dateBtn}>
           <Ionicons name="chevron-back" size={20} color={colors.primary} />
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => setDate(today())}>
+        <TouchableOpacity onPress={() => setShowDatePicker(true)}>
           <Text style={s.dateText}>{fmtDate(date)}{date === today() ? ` · ${t('today')}` : ''}</Text>
         </TouchableOpacity>
         <TouchableOpacity onPress={() => setDate(addDays(date, 1))} style={s.dateBtn}>
@@ -107,6 +109,29 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
         <Chip label={view === 'day' ? 'Week' : 'Day'} active={false}
           onPress={() => setView(view === 'day' ? 'week' : 'day')} />
       </View>
+
+      {showDatePicker && (
+        <Modal transparent animationType="fade">
+          <View style={s.datePickerModal}>
+            <Card style={{ padding: 16 }}>
+              <Text style={{ fontWeight: '700', marginBottom: 12, color: colors.text }}>Select Date</Text>
+              {Platform.OS === 'ios' ? (
+                <DatePickerIOS
+                  date={new Date(date + 'T00:00:00')}
+                  mode="date"
+                  onDateChange={(d) => setDate(d.toISOString().slice(0, 10))}
+                />
+              ) : (
+                <Text style={{ color: colors.muted }}>Date picker not available on Android</Text>
+              )}
+              <View style={{ flexDirection: 'row', marginTop: 12 }}>
+                <Btn label="Cancel" outline onPress={() => setShowDatePicker(false)} style={{ flex: 1, marginRight: 8 }} />
+                <Btn label="Done" onPress={() => setShowDatePicker(false)} style={{ flex: 1 }} />
+              </View>
+            </Card>
+          </View>
+        </Modal>
+      )}
       <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Btn small outline label="⧉ Yesterday" icon="copy-outline" color={colors.primaryDark}
@@ -747,4 +772,5 @@ const s = StyleSheet.create({
   qtyIn: { borderWidth: 1, borderColor: colors.border, borderRadius: 8,
     paddingHorizontal: 8, paddingVertical: 7, fontSize: 13,
     backgroundColor: colors.card, color: colors.text },
+  datePickerModal: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center', padding: 20 },
 });

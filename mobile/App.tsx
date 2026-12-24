@@ -86,9 +86,9 @@ function Root() {
         setUnlocked(!pin);
         setDbReady(true);
         
-        // Initialize sync service
-        const messName = await settingGet('mess_name').catch(() => 'default-mess');
-        syncService.setMessId(messName || 'default-mess');
+        // Initialize sync service with unique mess code
+        const messCode = await settingGet('mess_code').catch(() => '');
+        syncService.setMessId(messCode || 'default-mess');
       })
       .catch(e => { console.error('initDb failed', e); setDbError(String(e)); setDbReady(true); });
   }, []);

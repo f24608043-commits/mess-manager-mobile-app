@@ -316,11 +316,18 @@ async function seedDefaultsIfEmpty() {
   }
   const defaults: [string, string][] = [
     ['mess_name', 'Mustafai-Mess'], ['mess_name_ur', ''],
-    ['language', 'en'], ['default_people', '100'],
+    ['mess_code', ''], ['language', 'en'], ['default_people', '100'],
     ['pin_hash', ''], ['last_backup_at', ''],
   ];
   for (const [k, v] of defaults) {
     await d.runAsync(`insert or replace into app_settings(key,value) values(?,?)`, [k, v]);
+  }
+
+  // Generate unique mess code if not exists
+  const existingCode = await d.getFirstAsync<{ value: string }>(`select value from app_settings where key='mess_code'`);
+  if (!existingCode?.value) {
+    const code = 'M' + Math.random().toString(36).substring(2, 8).toUpperCase();
+    await d.runAsync(`insert or replace into app_settings(key,value) values(?,?)`, ['mess_code', code]);
   }
 
   // Seed ration items if items table is empty
