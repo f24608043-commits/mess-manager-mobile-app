@@ -315,12 +315,153 @@ async function seedDefaultsIfEmpty() {
     await d.runAsync(`insert or ignore into warehouses(id,name,name_ur,is_active) values('wh-main','Main Store','مرکزی گودام',1)`);
   }
   const defaults: [string, string][] = [
-    ['mess_name', 'Demo Central Mess'], ['mess_name_ur', ''],
+    ['mess_name', 'Mustafai-Mess'], ['mess_name_ur', ''],
     ['language', 'en'], ['default_people', '100'],
     ['pin_hash', ''], ['last_backup_at', ''],
   ];
   for (const [k, v] of defaults) {
-    await d.runAsync(`insert or ignore into app_settings(key,value) values(?,?)`, [k, v]);
+    await d.runAsync(`insert or replace into app_settings(key,value) values(?,?)`, [k, v]);
+  }
+
+  // Seed ration items if items table is empty
+  const anyItem = await d.getFirstAsync<{ n: number }>(`select count(*) n from items`);
+  if (!anyItem?.n) {
+    const now = new Date().toISOString();
+    const whId = 'wh-main';
+    
+    // Ration items with categories and quantities
+    const rationItems: [string, string, string, string, number, string][] = [
+      // Grains (اناج)
+      ['item-rice', 'Rice', 'cat-grains', 'u-kg', 180, 'kg'],
+      ['item-wheat-flour', 'Wheat Flour', 'cat-grains', 'u-kg', 192, 'kg'],
+      ['item-maize-flour', 'Maize Flour', 'cat-grains', 'u-kg', 2, 'kg'],
+      ['item-yellow-maize', 'Yellow Maize', 'cat-grains', 'u-pkt', 15, 'pkt'],
+      ['item-chickpea-flour', 'Chickpea Flour', 'cat-grains', 'u-pkt', 11, 'pkt'],
+      ['item-millet', 'Millet', 'cat-grains', 'u-kg', 500, 'kg'],
+      ['item-wheat-chaff', 'Wheat Chaff', 'cat-grains', 'u-kg', 1200, 'kg'],
+      ['item-oil', 'Oil', 'cat-oil', 'u-l', 45, 'L'],
+      ['item-salt', 'Salt', 'cat-spices', 'u-bag', 1, 'bag'],
+      ['item-sugar', 'Sugar', 'cat-grocery', 'u-kg', 50, 'kg'],
+      ['item-lentils', 'Lentils', 'cat-pulses', 'u-kg', 50, 'kg'],
+      // Spices (مصالحے)
+      ['item-red-chili', 'Red Chili', 'cat-spices', 'u-pkt', 451, 'pkt'],
+      ['item-black-pepper', 'Black Pepper', 'cat-spices', 'u-pkt', 55, 'pkt'],
+      ['item-green-chili', 'Green Chili', 'cat-veg', 'u-pkt', 25, 'pkt'],
+      ['item-cumin', 'Cumin', 'cat-spices', 'u-pkt', 40, 'pkt'],
+      ['item-fenugreek', 'Fenugreek', 'cat-spices', 'u-pkt', 50, 'pkt'],
+      ['item-turmeric', 'Turmeric', 'cat-spices', 'u-pkt', 80, 'pkt'],
+      ['item-mixed-spices', 'Mixed Spices', 'cat-spices', 'u-pkt', 600, 'pkt'],
+      ['item-coriander', 'Coriander', 'cat-spices', 'u-pkt', 110, 'pkt'],
+      ['item-bay-leaf', 'Bay Leaf', 'cat-spices', 'u-pkt', 50, 'pkt'],
+      ['item-cardamom', 'Cardamom', 'cat-spices', 'u-pkt', 9, 'pkt'],
+      ['item-ginger', 'Ginger', 'cat-spices', 'u-pkt', 8, 'pkt'],
+      ['item-garlic', 'Garlic', 'cat-spices', 'u-pkt', 5, 'pkt'],
+      ['item-nutmeg', 'Nutmeg', 'cat-spices', 'u-pkt', 1, 'pkt'],
+      ['item-cloves', 'Cloves', 'cat-spices', 'u-pkt', 5, 'pkt'],
+      ['item-cinnamon', 'Cinnamon', 'cat-spices', 'u-pkt', 1, 'pkt'],
+      ['item-star-anise', 'Star Anise', 'cat-spices', 'u-pkt', 1, 'pkt'],
+      ['item-mace', 'Mace', 'cat-spices', 'u-pkt', 2, 'pkt'],
+      // Beans (دالیں)
+      ['item-chickpeas', 'Chickpeas', 'cat-pulses', 'u-kg', 375, 'kg'],
+      ['item-black-chickpeas', 'Black Chickpeas', 'cat-pulses', 'u-kg', 50, 'kg'],
+      ['item-toor-dal', 'Toor Dal', 'cat-pulses', 'u-kg', 300, 'kg'],
+      ['item-masoor-dal', 'Masoor Dal', 'cat-pulses', 'u-kg', 400, 'kg'],
+      ['item-moong-dal', 'Moong Dal', 'cat-pulses', 'u-kg', 125, 'kg'],
+      ['item-urad-dal', 'Urad Dal', 'cat-pulses', 'u-kg', 150, 'kg'],
+      ['item-rajma', 'Rajma', 'cat-pulses', 'u-kg', 100, 'kg'],
+      ['item-lobia', 'Lobia', 'cat-pulses', 'u-kg', 350, 'kg'],
+      ['item-white-chickpeas', 'White Chickpeas', 'cat-pulses', 'u-kg', 6, 'kg'],
+      ['item-sabut-masoor', 'Sabut Masoor', 'cat-pulses', 'u-kg', 11, 'kg'],
+      ['item-chana-dal', 'Chana Dal', 'cat-pulses', 'u-kg', 1, 'kg'],
+      ['item-soybean', 'Soybean', 'cat-pulses', 'u-kg', 2, 'kg'],
+      ['item-moth', 'Moth', 'cat-pulses', 'u-kg', 5, 'kg'],
+      ['item-sabut-urad', 'Sabut Urad', 'cat-pulses', 'u-kg', 14, 'kg'],
+      ['item-chickpea-flour2', 'Chickpea Flour', 'cat-pulses', 'u-kg', 2, 'kg'],
+      // Other Items
+      ['item-rice2', 'Rice', 'cat-grains', 'u-kg', 125, 'kg'],
+      ['item-onion', 'Onion', 'cat-veg', 'u-kg', 75, 'kg'],
+      ['item-potato', 'Potato', 'cat-veg', 'u-kg', 100, 'kg'],
+      ['item-eggs', 'Eggs', 'cat-meat', 'u-pc', 50, 'pc'],
+      ['item-tea', 'Tea', 'cat-bev', 'u-kg', 10, 'kg'],
+      ['item-soap', 'Soap', 'cat-other', 'u-ctn', 1, 'ctn'],
+      ['item-tape', 'Tape', 'cat-other', 'u-pkt', 5, 'pkt'],
+      ['item-tape-roll', 'Tape Roll', 'cat-other', 'u-pc', 2, 'pc'],
+      ['item-milk-powder', 'Milk Powder', 'cat-dairy', 'u-g', 200, 'g'],
+      ['item-detergent', 'Detergent', 'cat-other', 'u-pkt', 30, 'pkt'],
+      ['item-bucket', 'Bucket', 'cat-other', 'u-pc', 20, 'pc'],
+      ['item-jug', 'Jug', 'cat-other', 'u-pc', 2, 'pc'],
+      ['item-mug', 'Mug', 'cat-other', 'u-pc', 20, 'pc'],
+      ['item-glass', 'Glass', 'cat-other', 'u-pc', 10, 'pc'],
+      ['item-plate', 'Plate', 'cat-other', 'u-pkt', 1, 'pkt'],
+      ['item-spoon', 'Spoon', 'cat-other', 'u-pkt', 1, 'pkt'],
+    ];
+
+    for (const [id, name, catId, unitId, qty, unitCode] of rationItems) {
+      await d.runAsync(
+        `insert or ignore into items(id,name,category_id,unit_id,created_at) values(?,?,?,?,?)`,
+        [id, name, catId, unitId, now]);
+      await d.runAsync(
+        `insert or ignore into stock_balances(item_id,warehouse_id,qty,updated_at) values(?,?,?,?)`,
+        [id, whId, qty, now]);
+      await d.runAsync(
+        `insert or ignore into stock_movements(id,item_id,warehouse_id,type,qty,ref_type,occurred_at,created_at) values(?,?,?,?,?,?,?,?)`,
+        [`${id}:opening`, id, whId, 'opening', qty, 'opening', now, now]);
+    }
+
+    // Recipes for weekly menu
+    const recipes: [string, string, string][] = [
+      ['rec-potato-egg-bhujia', 'Potato Egg Bhujia', 'breakfast'],
+      ['rec-potato-carrot', 'Potato Carrot', 'lunch'],
+      ['rec-haleem', 'Haleem', 'dinner'],
+      ['rec-black-chickpeas', 'Black Chickpeas', 'lunch'],
+      ['rec-potato-spinach', 'Potato Spinach', 'lunch'],
+      ['rec-chickpea-rice', 'Chickpea Rice', 'dinner'],
+      ['rec-milk-baqar-khani', 'Milk Baqar Khani', 'breakfast'],
+      ['rec-potato-chicken', 'Potato Chicken', 'lunch'],
+      ['rec-moong-masoor-dal', 'Moong Masoor Dal', 'dinner'],
+      ['rec-chicken-chickpeas', 'Chicken Chickpeas', 'lunch'],
+      ['rec-karhi-pakora', 'Karhi Pakora', 'dinner'],
+      ['rec-sabut-masoor', 'Sabut Masoor', 'lunch'],
+      ['rec-tea-rusk', 'Tea Rusk', 'breakfast'],
+      ['rec-chicken-biryani', 'Chicken Biryani', 'lunch'],
+      ['rec-dal-pumpkin', 'Dal Pumpkin', 'dinner'],
+      ['rec-shahi-chickpeas', 'Shahi Chickpeas', 'lunch'],
+      ['rec-spinach-turnips', 'Spinach Turnips', 'lunch'],
+      ['rec-dal-rice', 'Dal Rice', 'dinner'],
+      ['rec-rajma', 'Rajma', 'lunch'],
+      ['rec-potato-mutton', 'Potato Mutton', 'dinner'],
+    ];
+
+    for (const [id, name, mealType] of recipes) {
+      await d.runAsync(
+        `insert or ignore into recipes(id,name,meal_type,base_servings,created_at) values(?,?,?,100,?)`,
+        [id, name, mealType, now]);
+    }
+
+    // Meal plans for 7 days
+    const weeklyMenu: [string, string, string[]][] = [
+      ['2026-12-29', 'Monday', ['rec-potato-egg-bhujia', 'rec-potato-carrot', 'rec-haleem']],
+      ['2026-12-30', 'Tuesday', ['rec-black-chickpeas', 'rec-potato-spinach', 'rec-chickpea-rice']],
+      ['2026-12-31', 'Wednesday', ['rec-milk-baqar-khani', 'rec-potato-chicken', 'rec-moong-masoor-dal']],
+      ['2027-01-01', 'Thursday', ['rec-chicken-chickpeas', 'rec-karhi-pakora', 'rec-sabut-masoor']],
+      ['2027-01-02', 'Friday', ['rec-tea-rusk', 'rec-chicken-biryani', 'rec-dal-pumpkin']],
+      ['2027-01-03', 'Saturday', ['rec-shahi-chickpeas', 'rec-spinach-turnips', 'rec-karhi-pakora']],
+      ['2027-01-04', 'Sunday', ['rec-dal-rice', 'rec-rajma', 'rec-potato-mutton']],
+    ];
+
+    for (const [date, day, recipeIds] of weeklyMenu) {
+      for (let i = 0; i < recipeIds.length; i++) {
+        const recipeId = recipeIds[i];
+        const mealType = i === 0 ? 'breakfast' : (i === 1 ? 'lunch' : 'dinner');
+        const planId = `plan-${date}-${mealType}`;
+        await d.runAsync(
+          `insert or ignore into meal_plans(id,meal_date,meal_type,expected_people,status,created_at) values(?,?,?,?,?,?)`,
+          [planId, date, mealType, 100, 'planned', now]);
+        await d.runAsync(
+          `insert or ignore into meal_plan_dishes(id,plan_id,recipe_id,sort_order) values(?,?,?,?)`,
+          [`${planId}:d0`, planId, recipeId, 0]);
+      }
+    }
   }
 }
 
