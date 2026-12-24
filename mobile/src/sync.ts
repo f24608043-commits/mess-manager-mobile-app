@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 
 const SYNC_QUEUE_KEY = '@sync_queue';
-const SERVER_URL = process.env.EXPO_PUBLIC_SERVER_URL || 'https://ready-dogs-ring-pbvp.loca.lt';
+const SERVER_URL = process.env.EXPO_PUBLIC_SERVER_URL || 'https://mess-app-server-mess-060819ec.up.railway.app';
 
 interface SyncOperation {
   operation: 'create' | 'update' | 'delete';
