@@ -57,7 +57,7 @@ class SyncService {
     this.isConnecting = true;
     
     try {
-      const wsUrl = `${SERVER_URL.replace('http', 'ws')}/ws?mess_id=${this.messId}`;
+      const wsUrl = `${SERVER_URL.replace('http', 'ws')}/ws?mess_id=${encodeURIComponent(this.messId)}`;
       this.ws = new WebSocket(wsUrl);
       
       this.ws.onopen = () => {
