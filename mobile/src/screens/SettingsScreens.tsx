@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Alert, ScrollView, TextInput } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
@@ -17,6 +18,7 @@ import {
   Field, Btn, ErrorBox, Confirm, AppHeader, Chip,
 } from '../components';
 import * as db from '../db';
+import { syncService } from '../sync';
 
 // ======================================================================
 // Settings hub
@@ -27,6 +29,8 @@ export function SettingsScreen({ navigation }: any) {
   const [messName, setMessName] = useState('');
   const [messNameUr, setMessNameUr] = useState('');
   const [defaultPeople, setDefaultPeople] = useState('');
+  const [messCode, setMessCode] = useState('');
+  const [editingCode, setEditingCode] = useState(false);
   const [pinSet, setPinSet] = useState(false);
   const [showPin, setShowPin] = useState(false);
   const [newPin, setNewPin] = useState('');
@@ -38,6 +42,7 @@ export function SettingsScreen({ navigation }: any) {
     setMessName(await settingGet('mess_name'));
     setMessNameUr(await settingGet('mess_name_ur'));
     setDefaultPeople(await settingGet('default_people'));
+    setMessCode(await settingGet('mess_code'));
     setPinSet(!!(await settingGet('pin_hash')));
     return null;
   }, []);
@@ -47,6 +52,25 @@ export function SettingsScreen({ navigation }: any) {
     await settingSet('mess_name_ur', messNameUr);
     await settingSet('default_people', defaultPeople || '100');
     setMsg('Saved');
+    setTimeout(() => setMsg(''), 1500);
+  };
+
+  const saveMessCode = async () => {
+    if (!messCode.trim()) {
+      Alert.alert('Invalid code', 'Mess code cannot be empty');
+      return;
+    }
+    await settingSet('mess_code', messCode.trim().toUpperCase());
+    setEditingCode(false);
+    setMsg('Mess code saved - sync will reconnect');
+    setTimeout(() => setMsg(''), 2000);
+    // Reconnect sync with new code
+    syncService.setMessId(messCode.trim().toUpperCase());
+  };
+
+  const copyMessCode = async () => {
+    await Clipboard.setStringAsync(messCode);
+    setMsg('Mess code copied!');
     setTimeout(() => setMsg(''), 1500);
   };
 
@@ -89,6 +113,40 @@ export function SettingsScreen({ navigation }: any) {
         <Field label="Mess name (اردو)" value={messNameUr} onChange={setMessNameUr} />
         <Field label={t('defaultPeople')} value={defaultPeople} onChange={setDefaultPeople} keyboard="numeric" />
         <Btn small label={t('save')} icon="checkmark" onPress={saveProfile} />
+      </Card>
+
+      <SectionTitle>Sync Code</SectionTitle>
+      <Card>
+        <Muted>Use this code to sync data between devices. Both devices must have the same code.</Muted>
+        {editingCode ? (
+          <View style={{ flexDirection: 'row', marginTop: 10 }}>
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <TextInput
+                style={s.input}
+                placeholder="Enter sync code"
+                value={messCode}
+                onChangeText={setMessCode}
+                autoCapitalize="characters"
+                autoCorrect={false}
+              />
+            </View>
+            <Btn small label="Save" onPress={saveMessCode} />
+          </View>
+        ) : (
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
+            <View style={{ flex: 1, backgroundColor: colors.primaryLight, padding: 12, borderRadius: 10 }}>
+              <Text style={{ fontWeight: '700', fontSize: 18, color: colors.text, letterSpacing: 2 }}>
+                {messCode || 'No code set'}
+              </Text>
+            </View>
+            <TouchableOpacity style={{ marginLeft: 8 }} onPress={copyMessCode}>
+              <Ionicons name="copy-outline" size={24} color={colors.primary} />
+            </TouchableOpacity>
+            <TouchableOpacity style={{ marginLeft: 8 }} onPress={() => setEditingCode(true)}>
+              <Ionicons name="create-outline" size={24} color={colors.primary} />
+            </TouchableOpacity>
+          </View>
+        )}
       </Card>
 
       <SectionTitle>{t('language')}</SectionTitle>
