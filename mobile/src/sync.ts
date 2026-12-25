@@ -1,38 +1,30 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
+import { supabase } from './supabaseClient';
 
 const SYNC_QUEUE_KEY = '@sync_queue';
-const SERVER_URL = process.env.EXPO_PUBLIC_SERVER_URL || 'https://mess-app-server-mess-060819ec.up.railway.app';
+const API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:3000';
 
 interface SyncOperation {
   operation: 'create' | 'update' | 'delete';
   table: string;
   data: any;
+  mess_code: string;
   timestamp: number;
 }
 
-interface WebSocketMessage {
-  event: string;
-  data: any;
-}
-
 class SyncService {
-  private ws: WebSocket | null = null;
   private isOnline: boolean = true;
-  private isConnecting: boolean = false;
-  private messId: string = 'default-mess'; // This should be set from user settings
-  private reconnectTimer: any = null;
-  private serverUrl: string = process.env.EXPO_PUBLIC_SERVER_URL || 'http://localhost:4000';
+  private messCode: string = 'default-mess';
+  private subscriptions: any[] = [];
 
   constructor() {
     this.setupNetworkListener();
   }
 
-  setMessId(id: string) {
-    this.messId = id;
-    if (this.isOnline) {
-      this.connect();
-    }
+  setMessCode(code: string) {
+    this.messCode = code;
+    this.setupRealtimeSubscriptions();
   }
 
   private setupNetworkListener() {
@@ -42,86 +34,61 @@ class SyncService {
       
       if (this.isOnline && !wasOnline) {
         // Just came online
-        this.connect();
         this.syncPendingChanges();
-      } else if (!this.isOnline && wasOnline) {
-        // Just went offline
-        this.disconnect();
       }
     });
   }
 
-  connect() {
-    if (this.isConnecting || this.ws) return;
-    if (!this.messId || this.messId === 'default-mess') {
-      console.log('Sync service: No valid mess ID, skipping connection');
-      return;
-    }
+  private setupRealtimeSubscriptions() {
+    // Remove existing subscriptions
+    this.subscriptions.forEach(sub => sub.unsubscribe());
+    this.subscriptions = [];
+
+    if (this.messCode === 'default-mess') return;
+
+    // Subscribe to all relevant tables for this mess_code
+    const tables = ['items', 'stock_movements', 'meal_plans', 'meal_plan_dishes', 'recipes', 'recipe_ingredients', 'categories', 'units', 'warehouses'];
     
-    this.isConnecting = true;
-    
-    try {
-      // Replace http with ws, https with wss
-      const wsProtocol = SERVER_URL.startsWith('https') ? 'wss' : 'ws';
-      const wsUrl = `${SERVER_URL.replace(/^https?:\/\//, `${wsProtocol}://`)}/ws?mess_id=${encodeURIComponent(this.messId)}`;
-      console.log('Sync service: Connecting to', wsUrl, 'with mess ID:', this.messId);
-      this.ws = new WebSocket(wsUrl);
+    tables.forEach(table => {
+      const subscription = supabase
+        .channel(`mess_${this.messCode}_${table}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: table,
+            filter: `mess_code=eq.${this.messCode}`
+          },
+          (payload) => {
+            console.log('Realtime update:', table, payload);
+            this.handleRealtimeUpdate(payload);
+          }
+        )
+        .subscribe();
       
-      this.ws.onopen = () => {
-        console.log('Sync service: WebSocket connected successfully');
-        this.isConnecting = false;
-      };
-      
-      this.ws.onmessage = (event) => {
-        console.log('Sync service: Received message:', event.data);
-        try {
-          const message: WebSocketMessage = JSON.parse(event.data);
-          console.log('Sync service: Parsed message:', message);
-          this.handleRemoteUpdate(message);
-        } catch (e) {
-          console.error('Sync service: Failed to parse message:', e);
-        }
-      };
-      
-      this.ws.onerror = (error) => {
-        console.error('Sync service: WebSocket error:', error);
-        this.isConnecting = false;
-      };
-      
-      this.ws.onclose = (event) => {
-        console.log('Sync service: WebSocket closed, code:', event.code, 'reason:', event.reason);
-        this.ws = null;
-        this.isConnecting = false;
-        
-        // Reconnect after 10 seconds if still online
-        if (this.isOnline && !this.reconnectTimer) {
-          this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = null;
-            this.connect();
-          }, 10000);
-        }
-      };
-    } catch (e) {
-      console.error('Sync service: Connection failed:', e);
-      this.isConnecting = false;
-    }
+      this.subscriptions.push(subscription);
+    });
+
+    console.log(`Sync service: Subscribed to ${tables.length} tables for mess ${this.messCode}`);
   }
 
-  disconnect() {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
-  }
-
-  private async handleRemoteUpdate(message: WebSocketMessage) {
-    // Import dynamically to avoid circular dependency
+  private async handleRealtimeUpdate(payload: any) {
+    const { eventType, new: newRecord, old: oldRecord, table } = payload;
+    
+    // Import sync handlers
     const { handleRemoteUpdate } = await import('./syncHandlers');
-    handleRemoteUpdate(message.event, message.data);
+    
+    const eventMap: Record<string, string> = {
+      INSERT: 'create',
+      UPDATE: 'update',
+      DELETE: 'delete'
+    };
+
+    const operation = eventMap[eventType];
+    if (operation) {
+      handleRemoteUpdate(`${table}:${operation}`, newRecord || oldRecord);
+    }
   }
 
   async queueChange(operation: 'create' | 'update' | 'delete', table: string, data: any) {
@@ -129,6 +96,7 @@ class SyncService {
       operation,
       table,
       data,
+      mess_code: this.messCode,
       timestamp: Date.now()
     };
 
@@ -171,7 +139,7 @@ class SyncService {
       const op = queue[i];
       
       try {
-        const response = await fetch(`${SERVER_URL}/api/sync`, {
+        const response = await fetch(`${API_URL}/api/sync`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(op)
@@ -183,11 +151,11 @@ class SyncService {
           i--;
         } else {
           console.error('Sync failed for operation', op);
-          break; // Stop on error, retry next time
+          break;
         }
       } catch (e) {
         console.error('Sync error', e);
-        break; // Stop on error, retry next time
+        break;
       }
     }
 
@@ -196,6 +164,11 @@ class SyncService {
 
   getOnlineStatus(): boolean {
     return this.isOnline;
+  }
+
+  disconnect() {
+    this.subscriptions.forEach(sub => sub.unsubscribe());
+    this.subscriptions = [];
   }
 }
 

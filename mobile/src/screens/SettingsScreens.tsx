@@ -65,7 +65,7 @@ export function SettingsScreen({ navigation }: any) {
     setMsg('Mess code saved - sync will reconnect');
     setTimeout(() => setMsg(''), 2000);
     // Reconnect sync with new code
-    syncService.setMessId(messCode.trim().toUpperCase());
+    syncService.setMessCode(messCode.trim().toUpperCase());
   };
 
   const copyMessCode = async () => {

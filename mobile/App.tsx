@@ -88,7 +88,7 @@ function Root() {
         
         // Initialize sync service with unique mess code
         const messCode = await settingGet('mess_code').catch(() => '');
-        syncService.setMessId(messCode || 'default-mess');
+        syncService.setMessCode(messCode || 'default-mess');
       })
       .catch(e => { console.error('initDb failed', e); setDbError(String(e)); setDbReady(true); });
   }, []);
