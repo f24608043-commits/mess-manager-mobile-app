@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "Mustafai Mess",
-    "slug": "abubakar",
+    "slug": "mess-app",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/mosque-icon.png",
@@ -24,24 +24,22 @@
         "foregroundImage": "./assets/icon.png"
       },
       "predictiveBackGestureEnabled": false,
-      "usesCleartextTraffic": true,
       "permissions": [
         "INTERNET"
       ]
     },
-    "web": {
-      "favicon": "./assets/favicon.png"
-    },
     "plugins": [
       "expo-sqlite",
       "expo-secure-store",
-      "expo-sharing"
+      "expo-sharing",
+      "expo-font",
+      "@react-native-community/datetimepicker"
     ],
     "extra": {
       "eas": {
-        "projectId": "ae66aec9-da2f-4299-8e9c-498642a4a655"
+        "projectId": "b85fd858-cbe1-49ed-9460-fc09807ebc11"
       }
     },
-    "owner": "abubakardevins-team"
+    "owner": "orphixitsolutionss-team"
   }
 }

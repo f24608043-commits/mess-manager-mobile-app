@@ -1196,9 +1196,6 @@ export async function listRecipes(activeOnly = true) {
   return all<any>(
     `select * from recipes ${activeOnly ? 'where is_active=1' : ''} order by name`);
 }
-export async function recipeIngredients(recipeId: string) {
-  return all<any>(`select * from recipe_ingredients where recipe_id=?`, [recipeId]);
-}
 
 // ---------- weekly menu templates ----------
 
