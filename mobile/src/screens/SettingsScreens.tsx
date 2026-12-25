@@ -37,6 +37,13 @@ export function SettingsScreen({ navigation }: any) {
   const [confirmPin, setConfirmPin] = useState('');
   const [pinErr, setPinErr] = useState('');
   const [msg, setMsg] = useState('');
+  
+  // Sync state
+  const [syncEnabled, setSyncEnabled] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('');
+  const [lastSync, setLastSync] = useState('');
+  const [isOnline, setIsOnline] = useState(true);
 
   useQuery(async () => {
     setMessName(await settingGet('mess_name'));
@@ -44,6 +51,9 @@ export function SettingsScreen({ navigation }: any) {
     setDefaultPeople(await settingGet('default_people'));
     setMessCode(await settingGet('mess_code'));
     setPinSet(!!(await settingGet('pin_hash')));
+    setSyncEnabled((await settingGet('sync_enabled')) === 'true');
+    setLastSync(await settingGet('last_sync_at') || '');
+    setIsOnline(syncService.getOnlineStatus());
     return null;
   }, []);
 
@@ -85,6 +95,48 @@ export function SettingsScreen({ navigation }: any) {
   const removePin = async () => {
     await settingSet('pin_hash', '');
     setPinSet(false);
+  };
+
+  const toggleSync = async () => {
+    const newState = !syncEnabled;
+    await settingSet('sync_enabled', newState.toString());
+    setSyncEnabled(newState);
+    setMsg(newState ? 'Sync enabled' : 'Sync disabled');
+    setTimeout(() => setMsg(''), 1500);
+    
+    if (newState && messCode) {
+      syncService.setMessCode(messCode);
+    }
+  };
+
+  const manualSync = async () => {
+    if (!messCode) {
+      Alert.alert('Sync code required', 'Please set a sync code first');
+      return;
+    }
+    
+    setSyncing(true);
+    setSyncStatus('Syncing...');
+    
+    try {
+      // Trigger sync of pending changes
+      await syncService.syncPendingChanges();
+      
+      // Update last sync time
+      const now = new Date().toISOString();
+      await settingSet('last_sync_at', now);
+      setLastSync(now);
+      
+      setSyncStatus('Sync completed');
+      setMsg('Sync successful');
+    } catch (e: any) {
+      setSyncStatus('Sync failed');
+      setMsg('Sync failed: ' + (e?.message || e));
+    } finally {
+      setSyncing(false);
+      setTimeout(() => setSyncStatus(''), 3000);
+      setTimeout(() => setMsg(''), 3000);
+    }
   };
 
   const resetAll = () => {
@@ -146,6 +198,55 @@ export function SettingsScreen({ navigation }: any) {
               <Ionicons name="create-outline" size={24} color={colors.primary} />
             </TouchableOpacity>
           </View>
+        )}
+      </Card>
+
+      <SectionTitle>Data Synchronization</SectionTitle>
+      <Card>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Ionicons name={isOnline ? 'wifi' : 'wifi-outline'} size={20} color={isOnline ? colors.primary : colors.muted} />
+            <Muted style={{ marginLeft: 8 }}>{isOnline ? 'Online' : 'Offline'}</Muted>
+          </View>
+          <TouchableOpacity 
+            style={{ flexDirection: 'row', alignItems: 'center' }}
+            onPress={toggleSync}
+          >
+            <View style={{ 
+              width: 44, height: 24, borderRadius: 12, backgroundColor: syncEnabled ? colors.primary : colors.border,
+              justifyContent: 'center', paddingHorizontal: 2
+            }}>
+              <View style={{ 
+                width: 20, height: 20, borderRadius: 10, backgroundColor: '#fff',
+                transform: [{ translateX: syncEnabled ? 20 : 0 }]
+              }} />
+            </View>
+            <Muted style={{ marginLeft: 8 }}>{syncEnabled ? 'Enabled' : 'Disabled'}</Muted>
+          </TouchableOpacity>
+        </View>
+        
+        {syncEnabled && (
+          <>
+            <Muted style={{ marginBottom: 8 }}>
+              Last sync: {lastSync ? fmtDate(lastSync.slice(0, 10)) + ' ' + lastSync.slice(11, 16) : 'Never'}
+            </Muted>
+            {syncStatus ? (
+              <Muted style={{ color: syncStatus.includes('failed') ? colors.red : colors.primary, marginBottom: 8 }}>
+                {syncStatus}
+              </Muted>
+            ) : null}
+            <Btn 
+              small 
+              label={syncing ? 'Syncing...' : 'Sync Now'} 
+              icon="refresh-outline" 
+              onPress={manualSync}
+              disabled={syncing || !isOnline}
+            />
+          </>
+        )}
+        
+        {!syncEnabled && (
+          <Muted>Enable sync to synchronize data across devices with the same sync code.</Muted>
         )}
       </Card>
 
