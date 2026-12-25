@@ -38,8 +38,12 @@ export const today = (): string => new Date().toISOString().slice(0, 10);
 export const monthKey = (d = new Date()): string => d.toISOString().slice(0, 7);
 export const addDays = (iso: string, days: number): string => {
   const d = new Date(iso + 'T00:00:00');
-  d.setDate(d.getDate() + days);
-  return d.toISOString().slice(0, 10);
+  const result = new Date(d);
+  result.setDate(result.getDate() + days);
+  const year = result.getFullYear();
+  const month = String(result.getMonth() + 1).padStart(2, '0');
+  const day = String(result.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 };
 export const fmtDate = (d?: string | null): string => {
   if (!d) return '—';
