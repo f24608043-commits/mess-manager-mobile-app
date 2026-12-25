@@ -9,6 +9,9 @@ import {
   planCreate, planUpdate, planDelete, planDishes, recipeCreate, recipeUpdate,
   recipeDelete, mealRequirements, mealIssue, mealComplete, mealDelete,
   defaultWarehouseId, notifyDbChange,
+  listWeeklyTemplates, createWeeklyTemplate, updateWeeklyTemplate, deleteWeeklyTemplate,
+  getWeeklyTemplateMeals, saveWeeklyTemplateMeal, getWeeklyTemplateDishes, saveWeeklyTemplateDishes,
+  applyWeeklyTemplateToDate,
 } from '../db';
 import { useLang } from '../i18n';
 import { colors, num, qty as fmtQty, fmtDate, today, addDays } from '../theme';
@@ -22,21 +25,22 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 const MEAL_TYPES = ['breakfast', 'lunch', 'dinner', 'tea', 'snacks', 'event'];
 
 // ======================================================================
-// Top-level: 4 internal sections
+// Top-level: 5 internal sections
 // ======================================================================
 export default function MealsScreen() {
-  const [tab, setTab] = useState<'planner' | 'menu' | 'prepare' | 'history'>('planner');
+  const [tab, setTab] = useState<'planner' | 'menu' | 'prepare' | 'history' | 'templates'>('planner');
   const { t } = useLang();
   const labels: Record<string, string> = {
     planner: t('mealPlanner'), menu: t('menuBuilder'),
     prepare: t('prepareMeal'), history: t('mealHistory'),
+    templates: 'Weekly Menu',
   };
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
       <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
         <AppHeader title={t('meals')} />
         <View style={s.tabs}>
-          {(['planner', 'menu', 'prepare', 'history'] as const).map(k => (
+          {(['planner', 'menu', 'prepare', 'history', 'templates'] as const).map(k => (
             <TouchableOpacity key={k} style={[s.tab, tab === k && s.tabOn]} onPress={() => setTab(k)}>
               <Text style={[s.tabText, tab === k && { color: '#fff' }]} numberOfLines={1}>{labels[k]}</Text>
             </TouchableOpacity>
@@ -48,6 +52,7 @@ export default function MealsScreen() {
         {tab === 'menu' && <MenuBuilderTab />}
         {tab === 'prepare' && <PrepareTab />}
         {tab === 'history' && <HistoryTab />}
+        {tab === 'templates' && <WeeklyTemplatesTab />}
       </View>
     </View>
   );
@@ -64,6 +69,7 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
   const [editPlan, setEditPlan] = useState<any | null>(null);
   const [view, setView] = useState<'day' | 'week'>('day');
   const [showDatePicker, setShowDatePicker] = useState(false);
+  const [showTemplatePicker, setShowTemplatePicker] = useState(false);
 
   const plans = useQuery<any[]>(() =>
     all(`select * from meal_plans where meal_date=? order by meal_type`, [date]), [date]);
@@ -72,6 +78,17 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
     return all(`select * from meal_plans where meal_date>=? and meal_date<=?
                 order by meal_date, meal_type`, [start, addDays(start, 6)]);
   }, [date]);
+  const templates = useQuery<any[]>(() => listWeeklyTemplates(), []);
+
+  const applyTemplate = async (templateId: string) => {
+    Alert.alert('Apply Weekly Template', 'This will create meal plans for the week starting from the selected date. Existing plans for those dates will be replaced.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Apply', style: 'destructive', onPress: async () => {
+        await applyWeeklyTemplateToDate(templateId, date);
+        setShowTemplatePicker(false);
+      }},
+    ]);
+  };
 
   const copyDay = async (fromDate: string, toDate: string) => {
     const src = await all<any>(`select * from meal_plans where meal_date=?`, [fromDate]);
@@ -129,6 +146,8 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
             onPress={() => copyDay(addDays(date, -1), date)} />
           <Btn small outline label="⧉ Last week" icon="copy-outline" color={colors.primaryDark}
             onPress={() => copyDay(addDays(date, -7), date)} />
+          <Btn small outline label="📅 Apply Template" icon="calendar-outline" color={colors.primary}
+            onPress={() => setShowTemplatePicker(true)} />
         </View>
         <Btn small label={`+ ${t('planMeal')}`} icon="add" onPress={() => { setEditPlan(null); setShowForm(true); }} />
       </View>
@@ -158,6 +177,32 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
         </>
       ) : (
         <WeekView start={addDays(date, -((new Date(date + 'T00:00:00').getDay() + 6) % 7))} plans={weekPlans.data ?? []} />
+      )}
+
+      {showTemplatePicker && (
+        <Modal visible transparent animationType="slide">
+          <View style={s.modalBg}>
+            <View style={s.sheet}>
+              <Title size={17}>Apply Weekly Menu Template</Title>
+              <Muted>Starting from: {fmtDate(date)}</Muted>
+              {(templates.data ?? []).length === 0 ? (
+                <Card>
+                  <Muted>No templates found. Create one in the Weekly Menu tab first.</Muted>
+                </Card>
+              ) : (
+                (templates.data ?? []).map(t => (
+                  <Card key={t.id} style={{ marginBottom: 8 }}>
+                    <TouchableOpacity onPress={() => applyTemplate(t.id)}>
+                      <Text style={{ fontWeight: '700', color: colors.text }}>{t.name}</Text>
+                      <Muted>Tap to apply from {fmtDate(date)}</Muted>
+                    </TouchableOpacity>
+                  </Card>
+                ))
+              )}
+              <Btn outline label="Cancel" onPress={() => setShowTemplatePicker(false)} />
+            </View>
+          </View>
+        </Modal>
       )}
     </Screen>
   );
@@ -737,6 +782,249 @@ function MealDetailModal({ meal, onClose }: { meal: any; onClose: () => void }) 
             </Card>
           )}
           <Btn outline label={t('delete')} icon="trash-outline" color={colors.red} onPress={del} />
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+// ======================================================================
+// Weekly Menu Templates — recurring menu for each day of week
+// ======================================================================
+function WeeklyTemplatesTab() {
+  const nav = useNavigation<any>();
+  const templates = useQuery<any[]>(() => listWeeklyTemplates(), []);
+  const [showForm, setShowForm] = useState(false);
+  const [editTemplate, setEditTemplate] = useState<any | null>(null);
+
+  return (
+    <Screen>
+      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginBottom: 8 }}>
+        <Btn small label="+ New Template" icon="add" onPress={() => { setEditTemplate(null); setShowForm(true); }} />
+      </View>
+      {(templates.data ?? []).map(t => (
+        <ListRow key={t.id}
+          title={t.name}
+          sub="Recurring weekly menu"
+          icon="calendar-outline" iconColor={colors.primary}
+          onPress={() => nav.navigate('WeeklyTemplateEdit', { id: t.id })} />
+      ))}
+      {!(templates.data ?? []).length && !templates.loading && <Empty text="No weekly menu templates" />}
+      {showForm && (
+        <Modal visible transparent animationType="slide">
+          <View style={s.modalBg}>
+            <View style={s.sheet}>
+              <Title size={17}>Create Weekly Menu Template</Title>
+              <Field label="Template name" placeholder="e.g. Standard Menu" onChangeText={(v: string) => setEditTemplate({ name: v })} />
+              <View style={{ flexDirection: 'row', marginTop: 16 }}>
+                <View style={{ flex: 1, marginRight: 8 }}>
+                  <Btn label="Create" onPress={async () => {
+                    if (editTemplate?.name) {
+                      const id = await createWeeklyTemplate(editTemplate.name);
+                      setShowForm(false);
+                      nav.navigate('WeeklyTemplateEdit', { id });
+                    }
+                  }} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Btn outline label="Cancel" onPress={() => setShowForm(false)} />
+                </View>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
+    </Screen>
+  );
+}
+
+export function WeeklyTemplateEditScreen({ route }: any) {
+  const nav = useNavigation<any>();
+  const { id } = route.params;
+  const template = useQuery<any>(() => getWeeklyTemplate(id), [id]);
+  const templateMeals = useQuery<any[]>(() => getWeeklyTemplateMeals(id), [id]);
+  const [selectedDay, setSelectedDay] = useState(1); // 1 = Monday
+  const [selectedMealType, setSelectedMealType] = useState('lunch');
+  const [showMealForm, setShowMealForm] = useState(false);
+  const [editMeal, setEditMeal] = useState<any | null>(null);
+  const [applyDate, setApplyDate] = useState('');
+  const [showApplyPicker, setShowApplyPicker] = useState(false);
+
+  const DAYS = [
+    { value: 0, label: 'Sunday' },
+    { value: 1, label: 'Monday' },
+    { value: 2, label: 'Tuesday' },
+    { value: 3, label: 'Wednesday' },
+    { value: 4, label: 'Thursday' },
+    { value: 5, label: 'Friday' },
+    { value: 6, label: 'Saturday' },
+  ];
+
+  const currentMeal = (templateMeals.data ?? []).find(
+    m => m.day_of_week === selectedDay && m.meal_type === selectedMealType
+  );
+  const currentDishes = useQuery<any[]>(() => currentMeal ? getWeeklyTemplateDishes(currentMeal.id) : Promise.resolve([]), [currentMeal?.id]);
+  const recipes = useQuery<any[]>(() => listRecipes(), []);
+
+  const saveMeal = async (expectedPeople: number, notes: string, dishes: any[]) => {
+    await saveWeeklyTemplateMeal(id, selectedDay, selectedMealType, expectedPeople, notes);
+    if (currentMeal) {
+      await saveWeeklyTemplateDishes(currentMeal.id, dishes);
+    }
+  };
+
+  const applyTemplate = async () => {
+    if (!applyDate) return;
+    Alert.alert('Apply Template', 'This will create meal plans for the week starting from this date. Existing plans for those dates will be replaced.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Apply', style: 'destructive', onPress: async () => {
+        await applyWeeklyTemplateToDate(id, applyDate);
+        Alert.alert('Success', 'Weekly menu template applied successfully');
+        nav.goBack();
+      }},
+    ]);
+  };
+
+  if (!template.data) return <Screen><Loading /></Screen>;
+
+  return (
+    <Screen>
+      <AppHeader title={template.data.name} onBack />
+      
+      <Card>
+        <Text style={{ fontWeight: '700', marginBottom: 8 }}>Select Day</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 12 }}>
+          {DAYS.map(d => (
+            <Chip key={d.value} label={d.label} active={selectedDay === d.value}
+              onPress={() => setSelectedDay(d.value)} />
+          ))}
+        </View>
+        
+        <Text style={{ fontWeight: '700', marginBottom: 8 }}>Meal Type</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 12 }}>
+          {MEAL_TYPES.map(mt => (
+            <Chip key={mt} label={mt[0].toUpperCase() + mt.slice(1)} active={selectedMealType === mt}
+              onPress={() => setSelectedMealType(mt)} />
+          ))}
+        </View>
+      </Card>
+
+      {currentMeal ? (
+        <Card>
+          <Row style={{ justifyContent: 'space-between' }}>
+            <Text style={{ fontWeight: '800', color: colors.text }}>
+              {DAYS.find(d => d.value === selectedDay)?.label} · {selectedMealType}
+{' '}
+            </Text>
+            <TouchableOpacity onPress={() => { setEditMeal(currentMeal); setShowMealForm(true); }}>
+              <Ionicons name="create-outline" size={20} color={colors.primary} />
+            </TouchableOpacity>
+          </Row>
+          <Muted>Expected: {currentMeal.expected_people} people</Muted>
+          {(currentDishes.data ?? []).map((d: any) => (
+            <Text key={d.id} style={{ color: colors.text, marginTop: 4 }}>
+              • {d.recipe_name ?? d.custom_name}
+            </Text>
+          ))}
+          {!(currentDishes.data ?? []).length && <Muted>No dishes set</Muted>}
+        </Card>
+      ) : (
+        <Card>
+          <Muted>No meal planned for this day and meal type</Muted>
+          <Btn small outline label="+ Add Meal" icon="add" onPress={() => { setEditMeal(null); setShowMealForm(true); }} />
+        </Card>
+      )}
+
+      <SectionTitle>Actions</SectionTitle>
+      <Card>
+        <Field label="Apply template starting from" value={applyDate} onChange={setApplyDate} placeholder="YYYY-MM-DD" />
+        <Btn label="Apply to Calendar" icon="calendar-outline" onPress={applyTemplate} />
+      </Card>
+
+      {showMealForm && (
+        <WeeklyMealForm
+          templateId={id}
+          dayOfWeek={selectedDay}
+          mealType={selectedMealType}
+          meal={editMeal}
+          recipes={recipes.data ?? []}
+          onClose={() => { setShowMealForm(false); setEditMeal(null); }}
+          onSave={saveMeal}
+        />
+      )}
+
+      {showApplyPicker && (
+        <DateTimePicker
+          value={applyDate ? new Date(applyDate + 'T00:00:00') : new Date()}
+          mode="date"
+          display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+          onChange={(event, selectedDate) => {
+            if (selectedDate) {
+              setApplyDate(selectedDate.toISOString().slice(0, 10));
+            }
+            setShowApplyPicker(false);
+          }}
+        />
+      )}
+    </Screen>
+  );
+}
+
+function WeeklyMealForm({ templateId, dayOfWeek, mealType, meal, recipes, onClose, onSave }: any) {
+  const [people, setPeople] = useState(meal?.expected_people ? String(meal.expected_people) : '100');
+  const [notes, setNotes] = useState(meal?.notes ?? '');
+  const [dishes, setDishes] = useState<{ recipe_id?: string; custom_name?: string }[]>([]);
+  const [custom, setCustom] = useState('');
+
+  useQuery(async () => {
+    if (meal) {
+      const dishData = await getWeeklyTemplateDishes(meal.id);
+      setDishes(dishData.map((d: any) => ({ recipe_id: d.recipe_id, custom_name: d.custom_name })));
+    }
+  }, [meal?.id]);
+
+  const toggleRecipe = (id: string) =>
+    setDishes(ds => ds.some(d => d.recipe_id === id)
+      ? ds.filter(d => d.recipe_id !== id)
+      : [...ds, { recipe_id }]);
+
+  const save = async () => {
+    const allDishes = [...dishes, ...(custom.trim() ? [{ custom_name: custom.trim() }] : [])];
+    await onSave(Number(people) || 100, notes, allDishes);
+    onClose();
+  };
+
+  return (
+    <Modal visible transparent animationType="slide">
+      <View style={s.modalBg}>
+        <View style={s.sheet}>
+          <Title size={17}>{meal ? 'Edit' : 'Add'} Meal</Title>
+          <Field label="Expected people" value={people} onChange={setPeople} keyboard="numeric" />
+          <Field label="Notes" value={notes} onChange={setNotes} multiline />
+          <Text style={components.fieldLabelStyle}>Dishes</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginBottom: 10 }}>
+            {recipes.map((r: any) => {
+              const on = dishes.some(d => d.recipe_id === r.id);
+              return <Chip key={r.id} label={r.name} active={on} onPress={() => toggleRecipe(r.id)} />;
+            })}
+          </View>
+          {dishes.map((d, i) => (
+            <Row key={i} style={{ justifyContent: 'space-between' }}>
+              <Text>{recipes.find((r: any) => r.id === d.recipe_id)?.name ?? d.custom_name}</Text>
+              <TouchableOpacity onPress={() => setDishes(ds => ds.filter((_, j) => j !== i))}>
+                <Ionicons name="close-circle" size={18} color={colors.red} />
+              </TouchableOpacity>
+            </Row>
+          ))}
+          <Field label="Custom dish" value={custom} onChange={setCustom} placeholder="e.g. Salad" />
+          <View style={{ flexDirection: 'row', marginTop: 16 }}>
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <Btn label="Save" onPress={save} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Btn outline label="Cancel" onPress={onClose} />
+            </View>
+          </View>
         </View>
       </View>
     </Modal>

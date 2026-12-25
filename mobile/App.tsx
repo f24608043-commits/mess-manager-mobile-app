@@ -21,7 +21,7 @@ import {
   IssueFormScreen, IssuesScreen, WastageFormScreen, WastageListScreen,
   VerifyStockScreen, TransfersScreen, ShoppingListScreen,
 } from './src/screens/OpsScreens';
-import MealsScreen, { RecipeFormScreen } from './src/screens/MealsScreens';
+import MealsScreen, { RecipeFormScreen, WeeklyTemplateEditScreen } from './src/screens/MealsScreens';
 import {
   SettingsScreen, CategoriesScreen, UnitsScreen, WarehousesScreen, BackupScreen,
 } from './src/screens/SettingsScreens';
@@ -127,6 +127,7 @@ function Root() {
           <Stack.Screen name="ShoppingList" component={ShoppingListScreen} />
           {/* meals */}
           <Stack.Screen name="RecipeForm" component={RecipeFormScreen} />
+          <Stack.Screen name="WeeklyTemplateEdit" component={WeeklyTemplateEditScreen} />
           {/* settings & reports */}
           <Stack.Screen name="Settings" component={SettingsScreen} />
           <Stack.Screen name="Categories" component={CategoriesScreen} />

@@ -97,6 +97,19 @@ CREATE TABLE IF NOT EXISTS meal_plan_dishes (
   sort_order INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS mpd_plan_idx ON meal_plan_dishes(plan_id);
 
+-- weekly menu templates: recurring menu for each day of week
+CREATE TABLE IF NOT EXISTS weekly_menu_templates (
+  id TEXT PRIMARY KEY, name TEXT, is_active INTEGER DEFAULT 1, created_at TEXT);
+CREATE TABLE IF NOT EXISTS weekly_menu_template_meals (
+  id TEXT PRIMARY KEY, template_id TEXT, day_of_week INTEGER, meal_type TEXT,
+  expected_people INTEGER DEFAULT 100, notes TEXT,
+  UNIQUE(template_id, day_of_week, meal_type));
+CREATE TABLE IF NOT EXISTS weekly_menu_template_dishes (
+  id TEXT PRIMARY KEY, template_meal_id TEXT, recipe_id TEXT, custom_name TEXT,
+  sort_order INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS wmt_template_idx ON weekly_menu_template_meals(template_id);
+CREATE INDEX IF NOT EXISTS wmt_dish_idx ON weekly_menu_template_dishes(template_meal_id);
+
 -- prepared meals (snapshot of what was actually cooked)
 CREATE TABLE IF NOT EXISTS meals (
   id TEXT PRIMARY KEY, meal_plan_id TEXT, name TEXT,
@@ -1183,6 +1196,122 @@ export async function listRecipes(activeOnly = true) {
   return all<any>(
     `select * from recipes ${activeOnly ? 'where is_active=1' : ''} order by name`);
 }
+export async function recipeIngredients(recipeId: string) {
+  return all<any>(`select * from recipe_ingredients where recipe_id=?`, [recipeId]);
+}
+
+// ---------- weekly menu templates ----------
+
+export async function listWeeklyTemplates() {
+  return all<any>(`select * from weekly_menu_templates where is_active=1 order by created_at desc`);
+}
+
+export async function getWeeklyTemplate(id: string) {
+  return get<any>(`select * from weekly_menu_templates where id=?`, [id]);
+}
+
+export async function createWeeklyTemplate(name: string) {
+  const id = randomUUID();
+  await exec(
+    `insert into weekly_menu_templates(id,name,is_active,created_at) values(?,?,1,?)`,
+    [id, name, new Date().toISOString()]
+  );
+  notifyDbChange();
+  await syncService.queueChange('create', 'weekly_menu_templates', { id, name });
+  return id;
+}
+
+export async function updateWeeklyTemplate(id: string, name: string) {
+  await exec(`update weekly_menu_templates set name=? where id=?`, [name, id]);
+  notifyDbChange();
+  await syncService.queueChange('update', 'weekly_menu_templates', { id, name });
+}
+
+export async function deleteWeeklyTemplate(id: string) {
+  await exec(`update weekly_menu_templates set is_active=0 where id=?`, [id]);
+  notifyDbChange();
+  await syncService.queueChange('delete', 'weekly_menu_templates', { id });
+}
+
+export async function getWeeklyTemplateMeals(templateId: string) {
+  return all<any>(
+    `select * from weekly_menu_template_meals where template_id=? order by day_of_week, meal_type`,
+    [templateId]
+  );
+}
+
+export async function saveWeeklyTemplateMeal(templateId: string, dayOfWeek: number, mealType: string, expectedPeople: number, notes: string) {
+  const existing = await get<any>(
+    `select id from weekly_menu_template_meals where template_id=? and day_of_week=? and meal_type=?`,
+    [templateId, dayOfWeek, mealType]
+  );
+  if (existing) {
+    await exec(
+      `update weekly_menu_template_meals set expected_people=?, notes=? where id=?`,
+      [expectedPeople, notes, existing.id]
+    );
+  } else {
+    const id = randomUUID();
+    await exec(
+      `insert into weekly_menu_template_meals(id,template_id,day_of_week,meal_type,expected_people,notes) values(?,?,?,?,?,?)`,
+      [id, templateId, dayOfWeek, mealType, expectedPeople, notes]
+    );
+  }
+  notifyDbChange();
+}
+
+export async function getWeeklyTemplateDishes(templateMealId: string) {
+  return all<any>(
+    `select wmt.*, r.name as recipe_name from weekly_menu_template_dishes wmt
+     left join recipes r on r.id=wmt.recipe_id where wmt.template_meal_id=? order by sort_order`,
+    [templateMealId]
+  );
+}
+
+export async function saveWeeklyTemplateDishes(templateMealId: string, dishes: { recipe_id?: string; custom_name?: string }[]) {
+  await exec(`delete from weekly_menu_template_dishes where template_meal_id=?`, [templateMealId]);
+  for (const d of dishes) {
+    const id = randomUUID();
+    await exec(
+      `insert into weekly_menu_template_dishes(id,template_meal_id,recipe_id,custom_name,sort_order) values(?,?,?,?,?)`,
+      [id, templateMealId, d.recipe_id || null, d.custom_name || null, 0]
+    );
+  }
+  notifyDbChange();
+}
+
+export async function applyWeeklyTemplateToDate(templateId: string, startDate: string) {
+  const templateMeals = await getWeeklyTemplateMeals(templateId);
+  const start = new Date(startDate + 'T00:00:00');
+  
+  for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
+    const targetDate = new Date(start);
+    targetDate.setDate(targetDate.getDate() + dayOffset);
+    const dateStr = targetDate.toISOString().slice(0, 10);
+    const dayOfWeek = targetDate.getDay(); // 0 = Sunday, 1 = Monday, etc.
+    
+    const dayMeals = templateMeals.filter(m => m.day_of_week === dayOfWeek);
+    
+    for (const tm of dayMeals) {
+      const dishes = await getWeeklyTemplateDishes(tm.id);
+      const planId = randomUUID();
+      await exec(
+        `insert into meal_plans(id,meal_date,meal_type,expected_people,notes,status,created_at) values(?,?,?,?,?,?,?)`,
+        [planId, dateStr, tm.meal_type, tm.expected_people, tm.notes, 'planned', new Date().toISOString()]
+      );
+      
+      for (const d of dishes) {
+        const dishId = randomUUID();
+        await exec(
+          `insert into meal_plan_dishes(id,plan_id,recipe_id,custom_name,sort_order) values(?,?,?,?,?)`,
+          [dishId, planId, d.recipe_id, d.custom_name, 0]
+        );
+      }
+    }
+  }
+  notifyDbChange();
+}
+
 export async function recipeIngredients(recipeId: string) {
   return all<any>(
     `select ri.*, i.name as item_name, i.name_ur as item_name_ur, u.code as unit_code

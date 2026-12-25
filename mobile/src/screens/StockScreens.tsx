@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, Modal } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { randomUUID } from 'expo-crypto';
@@ -221,6 +221,10 @@ export function ItemDetailScreen({ route }: any) {
   const { id } = route.params;
   const { t } = useLang();
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
+  const [showEditStock, setShowEditStock] = useState(false);
+  const [editQty, setEditQty] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [editErr, setEditErr] = useState('');
 
   const item = useQuery<any>(async () => {
     return get<any>(
@@ -272,14 +276,45 @@ export function ItemDetailScreen({ route }: any) {
     }
   };
 
+  const saveStockEdit = async () => {
+    const newQty = Number(editQty);
+    if (isNaN(newQty) || newQty < 0) { setEditErr('Invalid quantity'); return; }
+    if (newQty === totalQty) { setShowEditStock(false); return; }
+    
+    setEditErr('');
+    const wh = await defaultWarehouseId();
+    const diff = newQty - totalQty;
+    
+    try {
+      const adjId = randomUUID();
+      await db.exec(
+        `insert into stock_adjustments(id, item_id, warehouse_id, system_qty, actual_qty, difference, reason, created_at)
+         values(?,?,?,?,?,?,?,?)`,
+        [adjId, id, wh, totalQty, newQty, diff, editReason || 'Manual stock correction', new Date().toISOString()]
+      );
+      await insertMovement({
+        item_id: id, warehouse_id: wh, type: diff > 0 ? 'adjustment_in' : 'adjustment_out',
+        qty: Math.abs(diff), ref_type: 'adjustment', ref_id: adjId,
+        note: editReason || 'Manual stock correction', occurred_at: today(),
+      });
+      await db.recomputeBalance(id, wh);
+      db.notifyDbChange();
+      setShowEditStock(false);
+      setEditQty('');
+      setEditReason('');
+    } catch (e: any) { setEditErr(e?.message ?? 'Failed to update stock'); }
+  };
+
   return (
     <Screen>
       <AppHeader title={i.name} sub={i.name_ur ?? undefined} onBack />
       <Card style={{ alignItems: 'center', paddingVertical: 16 }}>
-        <Text style={{ fontSize: 38, fontWeight: '800', color: STATUS_COLOR[st] }}>
-          {fmtQty(totalQty)}
-        </Text>
-        <Muted>{i.unit_name ?? i.unit_code ?? ''} {t('available').toLowerCase()}</Muted>
+        <TouchableOpacity onPress={() => { setEditQty(String(totalQty)); setShowEditStock(true); }}>
+          <Text style={{ fontSize: 38, fontWeight: '800', color: STATUS_COLOR[st] }}>
+            {fmtQty(totalQty)}
+          </Text>
+        </TouchableOpacity>
+        <Muted>{i.unit_name ?? i.unit_code ?? ''} {t('available').toLowerCase()} (tap to edit)</Muted>
         <View style={{ flexDirection: 'row', marginTop: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
           <Badge text={st === 'out' ? t('outOfStock') : st === 'low' ? t('lowStock') : t('available')}
             color={st === 'out' ? '#fff' : st === 'low' ? colors.orange : '#fff'}
@@ -388,6 +423,35 @@ export function ItemDetailScreen({ route }: any) {
           const m = (movements.data ?? []).find(x => x.id === confirmDel);
           if (m) void delMovement(m.id, m.ref_type, m.ref_id);
         }} />
+
+      <Modal visible={showEditStock} transparent animationType="slide">
+        <View style={s.modalBg}>
+          <View style={s.sheet}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <Title size={17}>Edit Stock Quantity</Title>
+              <TouchableOpacity onPress={() => setShowEditStock(false)}>
+                <Ionicons name="close" size={24} color={colors.text} />
+              </TouchableOpacity>
+            </View>
+            <ErrorBox text={editErr} />
+            <View style={{ marginBottom: 16 }}>
+              <Text style={components.fieldLabelStyle}>Current: {fmtQty(totalQty)} {i.unit_code ?? ''}</Text>
+              <Field label="New quantity" value={editQty} onChange={setEditQty}
+                keyboard="decimal-pad" placeholder="Enter new quantity" />
+            </View>
+            <Field label="Reason for change" value={editReason} onChange={setEditReason}
+              placeholder="e.g. Correction, Counting error, Damaged goods" multiline />
+            <View style={{ flexDirection: 'row', marginTop: 16 }}>
+              <View style={{ flex: 1, marginRight: 8 }}>
+                <Btn label="Save" icon="checkmark" onPress={saveStockEdit} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Btn outline label="Cancel" onPress={() => setShowEditStock(false)} />
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </Screen>
   );
 }
@@ -398,4 +462,9 @@ const s = StyleSheet.create({
   addBtn: { width: 46, height: 46, borderRadius: 12, backgroundColor: colors.primary,
     alignItems: 'center', justifyContent: 'center', marginLeft: 10 },
   statGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 10 },
+  miniBtn: { width: 32, height: 32, borderRadius: 6, backgroundColor: colors.primary,
+    alignItems: 'center', justifyContent: 'center' },
+  modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
+  sheet: { backgroundColor: colors.card, borderTopLeftRadius: 20, borderTopRightRadius: 20,
+    padding: 20, paddingBottom: 30 },
 });
