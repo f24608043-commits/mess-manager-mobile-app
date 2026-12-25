@@ -61,30 +61,35 @@ class SyncService {
     this.isConnecting = true;
     
     try {
-      const wsUrl = `${SERVER_URL.replace('http', 'ws')}/ws?mess_id=${encodeURIComponent(this.messId)}`;
-      console.log('Sync service: Connecting to', wsUrl);
+      // Replace http with ws, https with wss
+      const wsProtocol = SERVER_URL.startsWith('https') ? 'wss' : 'ws';
+      const wsUrl = `${SERVER_URL.replace(/^https?:\/\//, `${wsProtocol}://`)}/ws?mess_id=${encodeURIComponent(this.messId)}`;
+      console.log('Sync service: Connecting to', wsUrl, 'with mess ID:', this.messId);
       this.ws = new WebSocket(wsUrl);
       
       this.ws.onopen = () => {
-        console.log('Sync service connected');
+        console.log('Sync service: WebSocket connected successfully');
         this.isConnecting = false;
       };
       
       this.ws.onmessage = (event) => {
+        console.log('Sync service: Received message:', event.data);
         try {
           const message: WebSocketMessage = JSON.parse(event.data);
+          console.log('Sync service: Parsed message:', message);
           this.handleRemoteUpdate(message);
         } catch (e) {
-          // Silently ignore parse errors
+          console.error('Sync service: Failed to parse message:', e);
         }
       };
       
       this.ws.onerror = (error) => {
-        // Silently ignore WebSocket errors to avoid UI noise
+        console.error('Sync service: WebSocket error:', error);
         this.isConnecting = false;
       };
       
-      this.ws.onclose = () => {
+      this.ws.onclose = (event) => {
+        console.log('Sync service: WebSocket closed, code:', event.code, 'reason:', event.reason);
         this.ws = null;
         this.isConnecting = false;
         
@@ -97,6 +102,7 @@ class SyncService {
         }
       };
     } catch (e) {
+      console.error('Sync service: Connection failed:', e);
       this.isConnecting = false;
     }
   }

@@ -96,13 +96,21 @@ function PlannerTab({ goPrepare }: { goPrepare: () => void }) {
     <Screen>
       {/* date navigation */}
       <View style={s.dateNav}>
-        <TouchableOpacity onPress={() => setDate(addDays(date, -1))} style={s.dateBtn}>
+        <TouchableOpacity onPress={() => {
+          const newDate = addDays(date, -1);
+          console.log('Going back from', date, 'to', newDate);
+          setDate(newDate);
+        }} style={s.dateBtn}>
           <Ionicons name="chevron-back" size={20} color={colors.primary} />
         </TouchableOpacity>
         <TouchableOpacity onPress={() => setShowDatePicker(true)}>
           <Text style={s.dateText}>{fmtDate(date)}{date === today() ? ` · ${t('today')}` : ''}</Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => setDate(addDays(date, 1))} style={s.dateBtn}>
+        <TouchableOpacity onPress={() => {
+          const newDate = addDays(date, 1);
+          console.log('Going forward from', date, 'to', newDate);
+          setDate(newDate);
+        }} style={s.dateBtn}>
           <Ionicons name="chevron-forward" size={20} color={colors.primary} />
         </TouchableOpacity>
         <View style={{ flex: 1 }} />
