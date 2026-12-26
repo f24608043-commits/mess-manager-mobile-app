@@ -1,6 +1,6 @@
 import * as SQLite from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
-import { syncService } from './sync';
+import { initSyncOutbox } from './syncOutbox';
 
 // ============================================================================
 // Masjid Mess Manager — local SQLite schema (offline-first, quantity-based)
@@ -19,12 +19,12 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT);
 
 CREATE TABLE IF NOT EXISTS categories (
-  id TEXT PRIMARY KEY, type TEXT DEFAULT 'item', name TEXT, name_ur TEXT);
+  id TEXT PRIMARY KEY, type TEXT DEFAULT 'item', name TEXT, name_ur TEXT, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS units (
   id TEXT PRIMARY KEY, code TEXT, name TEXT, name_ur TEXT,
-  base_unit TEXT, conversion_factor REAL DEFAULT 1);
+  base_unit TEXT, conversion_factor REAL DEFAULT 1, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS warehouses (
-  id TEXT PRIMARY KEY, name TEXT, name_ur TEXT, is_active INTEGER DEFAULT 1);
+  id TEXT PRIMARY KEY, name TEXT, name_ur TEXT, is_active INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT);
 
 CREATE TABLE IF NOT EXISTS items (
   id TEXT PRIMARY KEY, name TEXT, name_ur TEXT, category_id TEXT,
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS stock_balances (
 CREATE TABLE IF NOT EXISTS stock_movements (
   id TEXT PRIMARY KEY, item_id TEXT, warehouse_id TEXT, type TEXT,
   qty REAL, ref_type TEXT, ref_id TEXT, note TEXT,
-  occurred_at TEXT, created_at TEXT);
+  occurred_at TEXT, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS sm_item_idx ON stock_movements(item_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS sm_ref_idx ON stock_movements(ref_type, ref_id);
 CREATE INDEX IF NOT EXISTS sm_date_idx ON stock_movements(occurred_at DESC);
@@ -83,32 +83,39 @@ CREATE TABLE IF NOT EXISTS stock_transfers (
 CREATE TABLE IF NOT EXISTS recipes (
   id TEXT PRIMARY KEY, name TEXT, name_ur TEXT, meal_type TEXT,
   base_servings REAL DEFAULT 1, instructions TEXT, notes TEXT,
-  image_uri TEXT, is_active INTEGER DEFAULT 1, created_at TEXT);
+  image_uri TEXT, is_active INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS recipe_ingredients (
-  id TEXT PRIMARY KEY, recipe_id TEXT, item_id TEXT, qty REAL);
+  id TEXT PRIMARY KEY, recipe_id TEXT, item_id TEXT, qty REAL, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS rci_recipe_idx ON recipe_ingredients(recipe_id);
 
 -- meal plans: one row per date+meal_type, dishes stored in meal_plan_dishes
 CREATE TABLE IF NOT EXISTS meal_plans (
   id TEXT PRIMARY KEY, meal_date TEXT, meal_type TEXT, expected_people INTEGER,
-  notes TEXT, status TEXT DEFAULT 'planned', created_at TEXT);
+  notes TEXT, status TEXT DEFAULT 'planned', created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS meal_plan_dishes (
   id TEXT PRIMARY KEY, plan_id TEXT, recipe_id TEXT, custom_name TEXT,
-  sort_order INTEGER DEFAULT 0);
+  sort_order INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS mpd_plan_idx ON meal_plan_dishes(plan_id);
 
 -- weekly menu templates: recurring menu for each day of week
 CREATE TABLE IF NOT EXISTS weekly_menu_templates (
-  id TEXT PRIMARY KEY, name TEXT, is_active INTEGER DEFAULT 1, created_at TEXT);
+  id TEXT PRIMARY KEY, name TEXT, is_active INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS weekly_menu_template_meals (
   id TEXT PRIMARY KEY, template_id TEXT, day_of_week INTEGER, meal_type TEXT,
-  expected_people INTEGER DEFAULT 100, notes TEXT,
+  expected_people INTEGER DEFAULT 100, notes TEXT, created_at TEXT, updated_at TEXT,
   UNIQUE(template_id, day_of_week, meal_type));
 CREATE TABLE IF NOT EXISTS weekly_menu_template_dishes (
   id TEXT PRIMARY KEY, template_meal_id TEXT, recipe_id TEXT, custom_name TEXT,
-  sort_order INTEGER DEFAULT 0);
+  sort_order INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS wmt_template_idx ON weekly_menu_template_meals(template_id);
 CREATE INDEX IF NOT EXISTS wmt_dish_idx ON weekly_menu_template_dishes(template_meal_id);
+
+-- meal plan overrides: date-specific overrides of recurring templates
+CREATE TABLE IF NOT EXISTS meal_plan_overrides (
+  id TEXT PRIMARY KEY, mess_code TEXT, meal_date TEXT, meal_type TEXT,
+  is_override INTEGER DEFAULT 1, notes TEXT, created_at TEXT, updated_at TEXT,
+  UNIQUE(mess_code, meal_date, meal_type));
+CREATE INDEX IF NOT EXISTS mpo_date_idx ON meal_plan_overrides(meal_date);
 
 -- prepared meals (snapshot of what was actually cooked)
 CREATE TABLE IF NOT EXISTS meals (
@@ -191,6 +198,7 @@ export async function initDb(): Promise<SQLite.SQLiteDatabase> {
     await db.execAsync('PRAGMA user_version = 2');
   }
   await seedDefaultsIfEmpty();
+  await initSyncOutbox();
   return db;
 }
 
@@ -643,8 +651,6 @@ export async function receiptCreate(r: {
     }
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('create', 'receipt', { id, ...r });
   return id;
 }
 
@@ -660,8 +666,6 @@ export async function receiptDelete(id: string) {
     await exec(`delete from receipts where id=?`, [id]);
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('delete', 'receipt', { id });
 }
 
 async function warehouseOfMovement(_refId: string): Promise<string | null> {
@@ -704,8 +708,6 @@ export async function issueCreate(i: {
     }
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('create', 'issue', { id, ...i });
   return id;
 }
 
@@ -721,8 +723,6 @@ export async function issueDelete(id: string) {
     await exec(`delete from stock_issues where id=?`, [id]);
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('delete', 'issue', { id });
 }
 
 // ---------- wastage ----------
@@ -827,8 +827,6 @@ export async function planCreate(p: {
     }
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('create', 'meal_plan', { id, ...p });
   return id;
 }
 
@@ -857,8 +855,6 @@ export async function planUpdate(id: string, p: {
     }
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('update', 'meal_plan', { id, ...p });
 }
 
 export async function planDelete(id: string) {
@@ -867,8 +863,6 @@ export async function planDelete(id: string) {
     await exec(`delete from meal_plans where id=?`, [id]);
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('delete', 'meal_plan', { id });
 }
 
 export async function planDishes(planId: string) {
@@ -1017,8 +1011,6 @@ export async function mealIssue(m: {
     }
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('create', 'meal', { id, ...m });
   return id;
 }
 
@@ -1066,8 +1058,6 @@ export async function mealComplete(mealId: string, p: {
     }
   });
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('update', 'meal', { id: mealId, ...p });
 }
 
 /** Delete a meal and reverse every stock effect it caused. */
@@ -1120,8 +1110,6 @@ export async function noteCreate(n: any) {
      n.item_id ?? null, n.ref_type ?? null, n.ref_id ?? null,
      n.reminder_at ?? null, n.photo_uri ?? null, now, now]);
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('create', 'note', { id, ...n });
   return id;
 }
 
@@ -1141,15 +1129,11 @@ export async function noteUpdate(id: string, n: any) {
       [...params, new Date().toISOString(), id]);
   }
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('update', 'note', { id, ...n });
 }
 
 export async function noteDelete(id: string) {
   await exec(`delete from notes where id=?`, [id]);
   notifyDbChange();
-  // Queue for sync
-  await syncService.queueChange('delete', 'note', { id });
 }
 
 // ---------- catalog helpers ----------
@@ -1214,20 +1198,17 @@ export async function createWeeklyTemplate(name: string) {
     [id, name, new Date().toISOString()]
   );
   notifyDbChange();
-  await syncService.queueChange('create', 'weekly_menu_templates', { id, name });
   return id;
 }
 
 export async function updateWeeklyTemplate(id: string, name: string) {
   await exec(`update weekly_menu_templates set name=? where id=?`, [name, id]);
   notifyDbChange();
-  await syncService.queueChange('update', 'weekly_menu_templates', { id, name });
 }
 
 export async function deleteWeeklyTemplate(id: string) {
   await exec(`update weekly_menu_templates set is_active=0 where id=?`, [id]);
   notifyDbChange();
-  await syncService.queueChange('delete', 'weekly_menu_templates', { id });
 }
 
 export async function getWeeklyTemplateMeals(templateId: string) {
@@ -1237,7 +1218,7 @@ export async function getWeeklyTemplateMeals(templateId: string) {
   );
 }
 
-export async function saveWeeklyTemplateMeal(templateId: string, dayOfWeek: number, mealType: string, expectedPeople: number, notes: string) {
+export async function saveWeeklyTemplateMeal(templateId: string, dayOfWeek: number, mealType: string, expectedPeople: number, notes: string): Promise<string> {
   const existing = await get<any>(
     `select id from weekly_menu_template_meals where template_id=? and day_of_week=? and meal_type=?`,
     [templateId, dayOfWeek, mealType]
@@ -1247,12 +1228,14 @@ export async function saveWeeklyTemplateMeal(templateId: string, dayOfWeek: numb
       `update weekly_menu_template_meals set expected_people=?, notes=? where id=?`,
       [expectedPeople, notes, existing.id]
     );
+    return existing.id;
   } else {
     const id = randomUUID();
     await exec(
       `insert into weekly_menu_template_meals(id,template_id,day_of_week,meal_type,expected_people,notes) values(?,?,?,?,?,?)`,
       [id, templateId, dayOfWeek, mealType, expectedPeople, notes]
     );
+    return id;
   }
   notifyDbChange();
 }
@@ -1277,15 +1260,16 @@ export async function saveWeeklyTemplateDishes(templateMealId: string, dishes: {
   notifyDbChange();
 }
 
-export async function applyWeeklyTemplateToDate(templateId: string, startDate: string) {
+export async function applyWeeklyTemplateToDate(templateId: string, startDate: string, endDate?: string) {
   const templateMeals = await getWeeklyTemplateMeals(templateId);
   const start = new Date(startDate + 'T00:00:00');
+  const end = endDate ? new Date(endDate + 'T00:00:00') : new Date(start);
+  end.setDate(end.getDate() + 6); // Default to 7 days if no end date
   
-  for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
-    const targetDate = new Date(start);
-    targetDate.setDate(targetDate.getDate() + dayOffset);
-    const dateStr = targetDate.toISOString().slice(0, 10);
-    const dayOfWeek = targetDate.getDay(); // 0 = Sunday, 1 = Monday, etc.
+  const currentDate = new Date(start);
+  while (currentDate <= end) {
+    const dateStr = currentDate.toISOString().slice(0, 10);
+    const dayOfWeek = currentDate.getDay(); // 0 = Sunday, 1 = Monday, etc.
     
     const dayMeals = templateMeals.filter(m => m.day_of_week === dayOfWeek);
     
@@ -1305,8 +1289,65 @@ export async function applyWeeklyTemplateToDate(templateId: string, startDate: s
         );
       }
     }
+    currentDate.setDate(currentDate.getDate() + 1);
   }
   notifyDbChange();
+}
+
+// ---------- meal plan overrides ----------
+
+export async function getMealPlanOverride(messCode: string, date: string, mealType: string) {
+  return get<any>(
+    `select * from meal_plan_overrides where mess_code=? and meal_date=? and meal_type=?`,
+    [messCode, date, mealType]
+  );
+}
+
+export async function getMealPlanOverridesForDate(messCode: string, date: string) {
+  return all<any>(
+    `select * from meal_plan_overrides where mess_code=? and meal_date=?`,
+    [messCode, date]
+  );
+}
+
+export async function getMealPlanOverridesForRange(messCode: string, startDate: string, endDate: string) {
+  return all<any>(
+    `select * from meal_plan_overrides where mess_code=? and meal_date between ? and ? order by meal_date, meal_type`,
+    [messCode, startDate, endDate]
+  );
+}
+
+export async function createMealPlanOverride(messCode: string, date: string, mealType: string, notes: string) {
+  const id = randomUUID();
+  await exec(
+    `insert into meal_plan_overrides(id,mess_code,meal_date,meal_type,is_override,notes,created_at,updated_at) values(?,?,?,?,1,?,?,?)`,
+    [id, messCode, date, mealType, notes, new Date().toISOString(), new Date().toISOString()]
+  );
+  notifyDbChange();
+  return id;
+}
+
+export async function updateMealPlanOverride(id: string, notes: string) {
+  await exec(
+    `update meal_plan_overrides set notes=?, updated_at=? where id=?`,
+    [notes, new Date().toISOString(), id]
+  );
+  notifyDbChange();
+}
+
+export async function deleteMealPlanOverride(id: string) {
+  await exec(`delete from meal_plan_overrides where id=?`, [id]);
+  notifyDbChange();
+}
+
+export async function resetMealPlanToTemplate(messCode: string, date: string, mealType: string) {
+  await exec(
+    `delete from meal_plan_overrides where mess_code=? and meal_date=? and meal_type=?`,
+    [messCode, date, mealType]
+  );
+  notifyDbChange();
+  // Also delete the specific meal plan to force re-application from template
+  await exec(`delete from meal_plans where meal_date=? and meal_type=?`, [date, mealType]);
 }
 
 export async function recipeIngredients(recipeId: string) {
@@ -1513,4 +1554,30 @@ export async function loadSampleData() {
   }
 
   notifyDbChange();
+}
+
+/**
+ * Rebuild stock_balances table from stock_movements
+ * Called after sync pull to ensure balances are accurate
+ */
+export async function rebuildStockBalances() {
+  const d = db!;
+  await d.execAsync(`
+    DELETE FROM stock_balances;
+    INSERT INTO stock_balances (item_id, warehouse_id, qty, updated_at)
+    SELECT 
+        sm.item_id,
+        sm.warehouse_id,
+        SUM(CASE 
+            WHEN sm.type IN ('receive', 'opening', 'return', 'meal_return', 'transfer_in') THEN sm.qty
+            WHEN sm.type IN ('issue', 'meal_issue', 'wastage', 'transfer_out') THEN -sm.qty
+            WHEN sm.type = 'adjustment' THEN sm.qty
+            ELSE 0
+        END) as qty,
+        datetime('now') as updated_at
+    FROM stock_movements sm
+    WHERE sm.deleted_at IS NULL
+    GROUP BY sm.item_id, sm.warehouse_id;
+  `);
+  console.log('Stock balances rebuilt from movements');
 }

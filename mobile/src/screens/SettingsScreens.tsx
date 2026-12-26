@@ -44,6 +44,8 @@ export function SettingsScreen({ navigation }: any) {
   const [syncStatus, setSyncStatus] = useState('');
   const [lastSync, setLastSync] = useState('');
   const [isOnline, setIsOnline] = useState(true);
+  const [pendingChanges, setPendingChanges] = useState(0);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   useQuery(async () => {
     setMessName(await settingGet('mess_name'));
@@ -52,9 +54,23 @@ export function SettingsScreen({ navigation }: any) {
     setMessCode(await settingGet('mess_code'));
     setPinSet(!!(await settingGet('pin_hash')));
     setSyncEnabled((await settingGet('sync_enabled')) === 'true');
-    setLastSync(await settingGet('last_sync_at') || '');
-    setIsOnline(syncService.getOnlineStatus());
-    return null;
+    
+    // Get initial sync status
+    const status = await syncService.getDetailedStatus();
+    setLastSync(status.lastSyncTime || '');
+    setIsOnline(status.isOnline);
+    setPendingChanges(status.pendingChanges);
+    setSyncError(status.lastError);
+    
+    // Subscribe to sync status changes
+    const unsubscribe = syncService.onStatusChange((s) => {
+      setLastSync(s.lastSyncTime || '');
+      setIsOnline(s.isOnline);
+      setPendingChanges(s.pendingChanges);
+      setSyncError(s.lastError);
+    });
+    
+    return unsubscribe;
   }, []);
 
   const saveProfile = async () => {
@@ -106,6 +122,19 @@ export function SettingsScreen({ navigation }: any) {
     
     if (newState && messCode) {
       syncService.setMessCode(messCode);
+      // Mark as source device and upload existing data on first sync enable
+      setSyncing(true);
+      setSyncStatus('Uploading existing data...');
+      try {
+        await syncService.markAsSourceDevice();
+        await syncService.uploadExistingData();
+        await syncService.manualSync();
+      } catch (e: any) {
+        setSyncError(e?.message || 'Upload failed');
+      } finally {
+        setSyncing(false);
+        setSyncStatus('');
+      }
     }
   };
 
@@ -117,20 +146,12 @@ export function SettingsScreen({ navigation }: any) {
     
     setSyncing(true);
     setSyncStatus('Syncing...');
+    setSyncError(null);
     
     try {
-      // Trigger sync of pending changes
-      await syncService.syncPendingChanges();
-      
-      // Update last sync time
-      const now = new Date().toISOString();
-      await settingSet('last_sync_at', now);
-      setLastSync(now);
-      
-      setSyncStatus('Sync completed');
+      await syncService.manualSync();
       setMsg('Sync successful');
     } catch (e: any) {
-      setSyncStatus('Sync failed');
       setMsg('Sync failed: ' + (e?.message || e));
     } finally {
       setSyncing(false);
@@ -227,9 +248,19 @@ export function SettingsScreen({ navigation }: any) {
         
         {syncEnabled && (
           <>
-            <Muted style={{ marginBottom: 8 }}>
+            <Muted style={{ marginBottom: 4 }}>
               Last sync: {lastSync ? fmtDate(lastSync.slice(0, 10)) + ' ' + lastSync.slice(11, 16) : 'Never'}
             </Muted>
+            {pendingChanges > 0 && (
+              <Muted style={{ color: colors.orange, marginBottom: 4 }}>
+                {pendingChanges} pending change{pendingChanges > 1 ? 's' : ''}
+              </Muted>
+            )}
+            {syncError && (
+              <Muted style={{ color: colors.red, marginBottom: 8 }}>
+                Error: {syncError}
+              </Muted>
+            )}
             {syncStatus ? (
               <Muted style={{ color: syncStatus.includes('failed') ? colors.red : colors.primary, marginBottom: 8 }}>
                 {syncStatus}
