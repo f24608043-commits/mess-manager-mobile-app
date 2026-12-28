@@ -9,7 +9,8 @@ import * as Crypto from 'expo-crypto';
 import { useQuery } from '../hooks';
 import {
   all, get, exec, settingGet, settingSet, listCategories, listUnits, listWarehouses,
-  loadSampleData, notifyDbChange,
+  loadSampleData, notifyDbChange, exportBackup as dbExportBackup, importBackup as dbImportBackup,
+  checkForeignKeys,
 } from '../db';
 import { useLang } from '../i18n';
 import { colors, fmtDate, today } from '../theme';
@@ -30,7 +31,6 @@ export function SettingsScreen({ navigation }: any) {
   const [messNameUr, setMessNameUr] = useState('');
   const [defaultPeople, setDefaultPeople] = useState('');
   const [messCode, setMessCode] = useState('');
-  const [editingCode, setEditingCode] = useState(false);
   const [pinSet, setPinSet] = useState(false);
   const [showPin, setShowPin] = useState(false);
   const [newPin, setNewPin] = useState('');
@@ -46,6 +46,10 @@ export function SettingsScreen({ navigation }: any) {
   const [isOnline, setIsOnline] = useState(true);
   const [pendingChanges, setPendingChanges] = useState(0);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncMode, setSyncMode] = useState<'none' | 'create' | 'join'>('none');
+  const [joinCode, setJoinCode] = useState('');
+  const [messDevices, setMessDevices] = useState<any[]>([]);
+  const [fkViolations, setFkViolations] = useState<any[]>([]);
 
   useQuery(async () => {
     setMessName(await settingGet('mess_name'));
@@ -70,7 +74,22 @@ export function SettingsScreen({ navigation }: any) {
       setSyncError(s.lastError);
     });
     
-    return unsubscribe;
+    // Load mess devices if sync is enabled
+    if (syncEnabled && messCode) {
+      setMessDevices(await syncService.getMessDevices());
+    }
+    
+    // Subscribe to data changes to refresh device list
+    const dataUnsubscribe = syncService.onDataChange(async () => {
+      if (syncEnabled && messCode) {
+        setMessDevices(await syncService.getMessDevices());
+      }
+    });
+    
+    return () => {
+      unsubscribe();
+      dataUnsubscribe();
+    };
   }, []);
 
   const saveProfile = async () => {
@@ -79,19 +98,6 @@ export function SettingsScreen({ navigation }: any) {
     await settingSet('default_people', defaultPeople || '100');
     setMsg('Saved');
     setTimeout(() => setMsg(''), 1500);
-  };
-
-  const saveMessCode = async () => {
-    if (!messCode.trim()) {
-      Alert.alert('Invalid code', 'Mess code cannot be empty');
-      return;
-    }
-    await settingSet('mess_code', messCode.trim().toUpperCase());
-    setEditingCode(false);
-    setMsg('Mess code saved - sync will reconnect');
-    setTimeout(() => setMsg(''), 2000);
-    // Reconnect sync with new code
-    syncService.setMessCode(messCode.trim().toUpperCase());
   };
 
   const copyMessCode = async () => {
@@ -113,29 +119,129 @@ export function SettingsScreen({ navigation }: any) {
     setPinSet(false);
   };
 
-  const toggleSync = async () => {
-    const newState = !syncEnabled;
-    await settingSet('sync_enabled', newState.toString());
-    setSyncEnabled(newState);
-    setMsg(newState ? 'Sync enabled' : 'Sync disabled');
-    setTimeout(() => setMsg(''), 1500);
-    
-    if (newState && messCode) {
-      syncService.setMessCode(messCode);
-      // Mark as source device and upload existing data on first sync enable
-      setSyncing(true);
-      setSyncStatus('Uploading existing data...');
-      try {
-        await syncService.markAsSourceDevice();
-        await syncService.uploadExistingData();
-        await syncService.manualSync();
-      } catch (e: any) {
-        setSyncError(e?.message || 'Upload failed');
-      } finally {
-        setSyncing(false);
-        setSyncStatus('');
+  const createMess = async () => {
+    // Auto-generate code if not set
+    let code = messCode;
+    if (!code) {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      code = 'M';
+      for (let i = 0; i < 6; i++) {
+        code += chars.charAt(Math.floor(Math.random() * chars.length));
       }
     }
+    
+    Alert.alert(
+      'Create New Mess',
+      `This will upload all your existing data to the cloud. Share your sync code "${code}" with other devices to let them join.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Create', style: 'default', onPress: async () => {
+          // Save mess code and enable sync immediately - survives app restart
+          await settingSet('mess_code', code);
+          await settingSet('sync_enabled', 'true');
+          setMessCode(code);
+          setSyncEnabled(true);
+          setSyncMode('none');
+          
+          // Start sync service
+          await syncService.setMessCode(code);
+          await syncService.markAsSourceDevice();
+          await syncService.registerDevice();
+          
+          setSyncing(true);
+          setSyncStatus('Adding data to sync queue...');
+          try {
+            await syncService.addAllExistingToOutbox();
+            setSyncStatus('Uploading...');
+            await syncService.manualSync();
+            setMessDevices(await syncService.getMessDevices());
+            setMsg('Mess created and synced successfully');
+          } catch (e: any) {
+            setSyncError(e?.message || 'Upload failed. Tap Sync Now to retry.');
+            setSyncStatus('Upload failed - tap Sync Now to retry');
+          } finally {
+            setSyncing(false);
+            setTimeout(() => setSyncStatus(''), 5000);
+          }
+        }}
+      ]
+    );
+  };
+
+  const joinMess = async () => {
+    const code = joinCode.trim().toUpperCase();
+    if (!code) {
+      Alert.alert('Error', 'Please enter a sync code');
+      return;
+    }
+    
+    if (code === messCode) {
+      Alert.alert('Error', 'Cannot join your own mess');
+      return;
+    }
+    
+    Alert.alert(
+      'Join Existing Mess',
+      `This will:\n1. Backup your current data\n2. Clear all local data\n3. Download data from mess code: ${code}\n\nYour local data will be replaced. Continue?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Join', style: 'destructive', onPress: async () => {
+          setSyncing(true);
+          setSyncStatus('Backing up data...');
+          let backupPath = '';
+          try {
+            // Backup current data
+            const backup = await dbExportBackup();
+            backupPath = `${FileSystem.documentDirectory}backup_before_join_${Date.now()}.json`;
+            await FileSystem.writeAsStringAsync(backupPath, JSON.stringify(backup, null, 2));
+            
+            setSyncStatus('Validating sync code...');
+            await syncService.validateMessCode(code);
+            
+            setSyncStatus('Clearing local data...');
+            await syncService.clearSyncedData();
+            
+            setSyncStatus('Downloading data...');
+            await syncService.setMessCode(code);
+            await syncService.markAsJoiningDevice();
+            await syncService.registerDevice();
+            await syncService.resetSyncCursors();
+            await syncService.manualSync();
+            
+            // Save settings only after successful download
+            await settingSet('mess_code', code);
+            await settingSet('sync_enabled', 'true');
+            setMessCode(code);
+            setSyncEnabled(true);
+            setSyncMode('none');
+            setJoinCode('');
+            setMessDevices(await syncService.getMessDevices());
+            setMsg(`Joined mess ${code} successfully`);
+          } catch (e: any) {
+            setSyncError(e?.message || 'Failed to join mess');
+            setSyncStatus('Download failed - restoring backup...');
+            
+            // Restore backup on failure
+            if (backupPath) {
+              try {
+                const backupText = await FileSystem.readAsStringAsync(backupPath);
+                const backup = JSON.parse(backupText);
+                await dbImportBackup(backup);
+                setSyncStatus('Backup restored');
+              } catch (restoreErr) {
+                console.error('Failed to restore backup:', restoreErr);
+                setSyncStatus('Backup restore failed');
+              }
+            }
+            
+            Alert.alert('Join Failed', e?.message || 'Failed to join mess. Your data has been restored from backup.');
+          } finally {
+            setSyncing(false);
+            setTimeout(() => setSyncStatus(''), 3000);
+          }
+        }}
+      ]
+    );
   };
 
   const manualSync = async () => {
@@ -158,6 +264,56 @@ export function SettingsScreen({ navigation }: any) {
       setTimeout(() => setSyncStatus(''), 3000);
       setTimeout(() => setMsg(''), 3000);
     }
+  };
+
+  const checkOrphans = async () => {
+    const violations = await checkForeignKeys();
+    setFkViolations(violations);
+    if (violations.length > 0) {
+      Alert.alert('Foreign Key Violations', `Found ${violations.length} orphaned records. Check console for details.`);
+      console.log('FK Violations:', violations);
+    } else {
+      Alert.alert('No Violations', 'No foreign key violations found.');
+    }
+  };
+
+  const leaveMess = async () => {
+    const pending = pendingChanges;
+    
+    Alert.alert(
+      'Leave Mess',
+      pending > 0 
+        ? `You have ${pending} pending change${pending > 1 ? 's' : ''} that will not be synced. Your data will remain on this device, but sync will be disabled. Continue?`
+        : 'This will disable sync for this device. Your data will remain on the device, but will no longer sync with the cloud. Continue?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Leave', style: 'destructive', onPress: async () => {
+          setSyncing(true);
+          setSyncStatus('Stopping sync...');
+          try {
+            // Stop sync first
+            await syncService.leaveMess();
+            
+            setSyncStatus('Clearing sync data...');
+            await settingSet('mess_code', '');
+            await settingSet('sync_enabled', 'false');
+            setMessCode('');
+            setSyncEnabled(false);
+            setLastSync('');
+            setSyncError(null);
+            setPendingChanges(0);
+            
+            setMsg('Left mess successfully. Data preserved locally.');
+          } catch (e: any) {
+            setSyncError(e?.message || 'Failed to leave mess');
+            Alert.alert('Leave Failed', e?.message || 'Failed to leave mess. Please try again.');
+          } finally {
+            setSyncing(false);
+            setSyncStatus('');
+          }
+        }}
+      ]
+    );
   };
 
   const resetAll = () => {
@@ -188,39 +344,6 @@ export function SettingsScreen({ navigation }: any) {
         <Btn small label={t('save')} icon="checkmark" onPress={saveProfile} />
       </Card>
 
-      <SectionTitle>Sync Code</SectionTitle>
-      <Card>
-        <Muted>Use this code to sync data between devices. Both devices must have the same code.</Muted>
-        {editingCode ? (
-          <View style={{ flexDirection: 'row', marginTop: 10 }}>
-            <View style={{ flex: 1, marginRight: 8 }}>
-              <TextInput
-                style={s.input}
-                placeholder="Enter sync code"
-                value={messCode}
-                onChangeText={setMessCode}
-                autoCapitalize="characters"
-                autoCorrect={false}
-              />
-            </View>
-            <Btn small label="Save" onPress={saveMessCode} />
-          </View>
-        ) : (
-          <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
-            <View style={{ flex: 1, backgroundColor: colors.primaryLight, padding: 12, borderRadius: 10 }}>
-              <Text style={{ fontWeight: '700', fontSize: 18, color: colors.text, letterSpacing: 2 }}>
-                {messCode || 'No code set'}
-              </Text>
-            </View>
-            <TouchableOpacity style={{ marginLeft: 8 }} onPress={copyMessCode}>
-              <Ionicons name="copy-outline" size={24} color={colors.primary} />
-            </TouchableOpacity>
-            <TouchableOpacity style={{ marginLeft: 8 }} onPress={() => setEditingCode(true)}>
-              <Ionicons name="create-outline" size={24} color={colors.primary} />
-            </TouchableOpacity>
-          </View>
-        )}
-      </Card>
 
       <SectionTitle>Data Synchronization</SectionTitle>
       <Card>
@@ -229,27 +352,43 @@ export function SettingsScreen({ navigation }: any) {
             <Ionicons name={isOnline ? 'wifi' : 'wifi-outline'} size={20} color={isOnline ? colors.primary : colors.muted} />
             <Muted style={{ marginLeft: 8 }}>{isOnline ? 'Online' : 'Offline'}</Muted>
           </View>
-          <TouchableOpacity 
-            style={{ flexDirection: 'row', alignItems: 'center' }}
-            onPress={toggleSync}
-          >
-            <View style={{ 
-              width: 44, height: 24, borderRadius: 12, backgroundColor: syncEnabled ? colors.primary : colors.border,
-              justifyContent: 'center', paddingHorizontal: 2
-            }}>
-              <View style={{ 
-                width: 20, height: 20, borderRadius: 10, backgroundColor: '#fff',
-                transform: [{ translateX: syncEnabled ? 20 : 0 }]
-              }} />
-            </View>
-            <Muted style={{ marginLeft: 8 }}>{syncEnabled ? 'Enabled' : 'Disabled'}</Muted>
-          </TouchableOpacity>
+          <Muted>{syncEnabled ? 'Sync Active' : 'Sync Inactive'}</Muted>
         </View>
         
-        {syncEnabled && (
+        {!syncEnabled ? (
           <>
+            <Muted style={{ marginBottom: 12 }}>
+              Set up sync to share data between devices:
+            </Muted>
+            <View style={{ marginBottom: 8 }}>
+              <Btn 
+                label="Create Mess" 
+                icon="add-circle-outline"
+                onPress={() => setSyncMode('create')}
+              />
+            </View>
+            <Btn 
+              label="Join Mess" 
+              icon="log-in-outline"
+              onPress={() => setSyncMode('join')}
+            />
+          </>
+        ) : (
+          <>
+            {messCode && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                <View style={{ flex: 1, backgroundColor: colors.primaryLight, padding: 12, borderRadius: 10 }}>
+                  <Text style={{ fontWeight: '700', fontSize: 16, color: colors.text, letterSpacing: 2 }}>
+                    {messCode}
+                  </Text>
+                </View>
+                <TouchableOpacity style={{ marginLeft: 8 }} onPress={copyMessCode}>
+                  <Ionicons name="copy-outline" size={24} color={colors.primary} />
+                </TouchableOpacity>
+              </View>
+            )}
             <Muted style={{ marginBottom: 4 }}>
-              Last sync: {lastSync ? fmtDate(lastSync.slice(0, 10)) + ' ' + lastSync.slice(11, 16) : 'Never'}
+              Last sync: {lastSync ? new Date(lastSync).toLocaleString() : 'Never'}
             </Muted>
             {pendingChanges > 0 && (
               <Muted style={{ color: colors.orange, marginBottom: 4 }}>
@@ -273,13 +412,101 @@ export function SettingsScreen({ navigation }: any) {
               onPress={manualSync}
               disabled={syncing || !isOnline}
             />
+            <View style={{ marginTop: 8 }}>
+              <Btn 
+                small 
+                outline 
+                label="Leave Mess" 
+                icon="log-out-outline"
+                onPress={leaveMess}
+                disabled={syncing}
+              />
+            </View>
+            <View style={{ marginTop: 8 }}>
+              <Btn 
+                small 
+                outline 
+                label="Check FK Violations" 
+                icon="alert-circle-outline"
+                onPress={checkOrphans}
+                disabled={syncing}
+              />
+            </View>
+            
+            {messDevices.length > 0 && (
+              <View style={{ marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: colors.border }}>
+                <Muted style={{ marginBottom: 8, fontWeight: '700' }}>
+                  Connected Devices ({messDevices.length})
+                </Muted>
+                {messDevices.map((device, idx) => (
+                  <View key={device.id || idx} style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <Muted>{device.device_name || 'Unknown Device'}</Muted>
+                    <Muted style={{ fontSize: 12 }}>
+                      {device.last_sync_at ? new Date(device.last_sync_at).toLocaleString() : 'Never'}
+                    </Muted>
+                  </View>
+                ))}
+              </View>
+            )}
           </>
         )}
-        
-        {!syncEnabled && (
-          <Muted>Enable sync to synchronize data across devices with the same sync code.</Muted>
-        )}
       </Card>
+
+      {/* Create Mess Modal */}
+      {syncMode === 'create' && (
+        <Card style={{ backgroundColor: colors.primaryLight }}>
+          <SectionTitle>Create New Mess</SectionTitle>
+          <Muted style={{ marginBottom: 12 }}>
+            This will upload all your existing data to the cloud. A sync code will be generated automatically. Share it with other devices to let them join.
+          </Muted>
+          <Btn 
+            label="Create & Upload" 
+            icon="cloud-upload-outline"
+            onPress={createMess}
+            disabled={syncing}
+          />
+          <View style={{ marginTop: 8 }}>
+            <Btn 
+              small 
+              label="Cancel" 
+              onPress={() => setSyncMode('none')}
+            />
+          </View>
+        </Card>
+      )}
+
+      {/* Join Mess Modal */}
+      {syncMode === 'join' && (
+        <Card style={{ backgroundColor: colors.primaryLight }}>
+          <SectionTitle>Join Existing Mess</SectionTitle>
+          <Muted style={{ marginBottom: 8 }}>
+            Enter the sync code from another device to download its data.
+          </Muted>
+          <TextInput
+            style={s.input}
+            placeholder="Enter sync code (e.g., MABC123)"
+            value={joinCode}
+            onChangeText={setJoinCode}
+            autoCapitalize="characters"
+            autoCorrect={false}
+          />
+          <View style={{ marginTop: 8 }}>
+            <Btn 
+              label="Join & Download" 
+              icon="cloud-download-outline"
+              onPress={joinMess}
+              disabled={syncing || !joinCode.trim()}
+            />
+          </View>
+          <View style={{ marginTop: 8 }}>
+            <Btn 
+              small 
+              label="Cancel" 
+              onPress={() => setSyncMode('none')}
+            />
+          </View>
+        </Card>
+      )}
 
       <SectionTitle>{t('language')}</SectionTitle>
       <Card>
@@ -507,47 +734,6 @@ export function WarehousesScreen() {
 // ======================================================================
 // Backup & restore — full JSON export/import of every table
 // ======================================================================
-const BACKUP_TABLES = [
-  'app_settings', 'meta', 'categories', 'units', 'warehouses', 'items',
-  'stock_balances', 'stock_movements', 'receipts', 'receipt_items',
-  'stock_issues', 'stock_issue_items', 'wastage', 'stock_adjustments',
-  'stock_transfers', 'recipes', 'recipe_ingredients', 'meal_plans',
-  'meal_plan_dishes', 'meals', 'meal_dishes', 'meal_consumptions',
-  'meal_returns', 'notes',
-];
-
-export async function exportBackup(): Promise<string> {
-  const dump: Record<string, any[]> = {};
-  for (const t of BACKUP_TABLES) {
-    dump[t] = await all(`select * from ${t}`).catch(() => []);
-  }
-  return JSON.stringify({ app: 'mess-manager', version: 2, created_at: new Date().toISOString(), data: dump });
-}
-
-export async function importBackup(json: string) {
-  const parsed = JSON.parse(json);
-  const dump = parsed?.data;
-  if (!dump || typeof dump !== 'object') throw new Error('Invalid backup file');
-  const d = db.getDb();
-  await db.tx(async () => {
-    for (const t of BACKUP_TABLES) {
-      await exec(`delete from ${t}`).catch(() => {});
-    }
-    for (const t of BACKUP_TABLES) {
-      const rows = dump[t];
-      if (!Array.isArray(rows)) continue;
-      for (const row of rows) {
-        const keys = Object.keys(row);
-        if (!keys.length) continue;
-        await exec(
-          `insert into ${t}(${keys.join(',')}) values(${keys.map(() => '?').join(',')})`,
-          keys.map(k => row[k] ?? null));
-      }
-    }
-  });
-  notifyDbChange();
-}
-
 export function BackupScreen() {
   const { t } = useLang();
   const [busy, setBusy] = useState(false);
@@ -559,7 +745,8 @@ export function BackupScreen() {
   const doBackup = async () => {
     setBusy(true); setMsg('');
     try {
-      const json = await exportBackup();
+      const backup = await dbExportBackup();
+      const json = JSON.stringify(backup, null, 2);
       const dir = FileSystem.documentDirectory ?? FileSystem.cacheDirectory;
       const path = `${dir}mess-backup-${today()}.json`;
       await FileSystem.writeAsStringAsync(path, json);
@@ -580,18 +767,19 @@ export function BackupScreen() {
       const res = await DocumentPicker.getDocumentAsync({ type: 'application/json', copyToCacheDirectory: true });
       if (res.canceled || !res.assets?.[0]) { setBusy(false); return; }
       const text = await FileSystem.readAsStringAsync(res.assets[0].uri);
+      const backup = JSON.parse(text);
       // safety: snapshot current data as a recovery backup before replacing
       const dir = FileSystem.documentDirectory ?? FileSystem.cacheDirectory;
       try {
-        const recovery = await exportBackup();
+        const recovery = await dbExportBackup();
         await FileSystem.writeAsStringAsync(
-          `${dir}mess-recovery-${Date.now()}.json`, recovery);
+          `${dir}mess-recovery-${Date.now()}.json`, JSON.stringify(recovery, null, 2));
       } catch {}
       Alert.alert('Restore backup?', 'Current data will be replaced by the backup contents.', [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Restore', style: 'destructive', onPress: async () => {
           try {
-            await importBackup(text);
+            await dbImportBackup(backup);
             setMsg('Restore complete — restart the app to be safe');
           } catch (e: any) { setMsg('Restore failed: ' + (e?.message ?? e)); }
           setBusy(false);

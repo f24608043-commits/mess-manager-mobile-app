@@ -1,6 +1,5 @@
 import * as SQLite from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
-import { initSyncOutbox } from './syncOutbox';
 
 // ============================================================================
 // Masjid Mess Manager — local SQLite schema (offline-first, quantity-based)
@@ -11,7 +10,8 @@ import { initSyncOutbox } from './syncOutbox';
 //
 // Schema versioning uses PRAGMA user_version:
 //   0/1 -> legacy synced schema (items/purchases/meals/... + financial tables)
-//   2    -> offline ration schema (this file)
+//   2    -> offline ration schema (non-UUID IDs)
+//   3    -> UUID migration (all IDs are now UUIDs)
 // ============================================================================
 
 const SCHEMA = `
@@ -197,7 +197,12 @@ export async function initDb(): Promise<SQLite.SQLiteDatabase> {
     await migrateV1toV2();
     await db.execAsync('PRAGMA user_version = 2');
   }
+  if (version < 3) {
+    await migrateToUUIDs();
+  }
   await seedDefaultsIfEmpty();
+  // Clear sync outbox before recreating triggers to remove old entries
+  await db.execAsync(`DELETE FROM sync_outbox`);
   await initSyncOutbox();
   return db;
 }
@@ -289,51 +294,176 @@ async function migrateV1toV2() {
   await tryExec(`update items set is_active=1 where is_active is null`);
 }
 
+// ---------- UUID migration (version 2 -> 3) ----------
+async function migrateToUUIDs() {
+  const d = db!;
+  console.log('Migrating to UUID IDs...');
+  
+  // Create temporary mapping table
+  await d.execAsync(`
+    CREATE TABLE IF NOT EXISTS id_mapping (
+      old_id TEXT PRIMARY KEY,
+      new_id TEXT NOT NULL,
+      table_name TEXT NOT NULL
+    );
+  `);
+  
+  // Helper to generate and store mapping
+  const mapId = async (tableName: string, oldId: string): Promise<string> => {
+    const existing = await d.getFirstAsync<{ new_id: string }>(
+      `SELECT new_id FROM id_mapping WHERE old_id = ? AND table_name = ?`, [oldId, tableName]);
+    if (existing) return existing.new_id;
+    
+    const newId = await randomUUID();
+    await d.runAsync(`INSERT INTO id_mapping (old_id, new_id, table_name) VALUES (?, ?, ?)`,
+      [oldId, newId, tableName]);
+    return newId;
+  };
+  
+  // Tables to migrate (in dependency order)
+  // Note: stock_balances is excluded - it's a computed table rebuilt from stock_movements
+  const tables = [
+    { name: 'categories', fk: [] },
+    { name: 'units', fk: [] },
+    { name: 'warehouses', fk: [] },
+    { name: 'items', fk: ['category_id', 'unit_id'] },
+    { name: 'recipes', fk: [] },
+    { name: 'recipe_ingredients', fk: ['recipe_id', 'item_id'] },
+    { name: 'weekly_menu_templates', fk: [] },
+    { name: 'weekly_menu_template_meals', fk: ['template_id'] },
+    { name: 'weekly_menu_template_dishes', fk: ['template_meal_id', 'recipe_id'] },
+    { name: 'meal_plans', fk: [] },
+    { name: 'meal_plan_dishes', fk: ['plan_id', 'recipe_id'] },
+    { name: 'meal_plan_overrides', fk: [] },
+    { name: 'receipts', fk: [] },
+    { name: 'receipt_items', fk: ['receipt_id', 'item_id'] },
+    { name: 'stock_issues', fk: ['warehouse_id'] },
+    { name: 'stock_issue_items', fk: ['issue_id', 'item_id'] },
+    { name: 'stock_movements', fk: ['item_id', 'warehouse_id'] },
+    { name: 'wastage', fk: ['item_id', 'warehouse_id'] },
+    { name: 'stock_adjustments', fk: ['item_id', 'warehouse_id'] },
+    { name: 'stock_transfers', fk: ['item_id', 'from_warehouse_id', 'to_warehouse_id'] },
+    { name: 'meals', fk: ['meal_plan_id'] },
+    { name: 'meal_dishes', fk: ['meal_id', 'recipe_id'] },
+    { name: 'meal_consumptions', fk: ['meal_id', 'item_id'] },
+    { name: 'meal_returns', fk: ['meal_id', 'item_id'] },
+    { name: 'notes', fk: ['item_id'] },
+  ];
+  
+  // Foreign key column to parent table mapping
+  const fkToTable: Record<string, string> = {
+    'category_id': 'categories',
+    'unit_id': 'units',
+    'warehouse_id': 'warehouses',
+    'from_warehouse_id': 'warehouses',
+    'to_warehouse_id': 'warehouses',
+    'item_id': 'items',
+    'recipe_id': 'recipes',
+    'meal_plan_id': 'meal_plans',
+    'template_id': 'weekly_menu_templates',
+    'template_meal_id': 'weekly_menu_template_meals',
+    'receipt_id': 'receipts',
+    'issue_id': 'stock_issues',
+    'meal_id': 'meals',
+    'plan_id': 'meal_plans',
+  };
+  
+  // Phase 1: Generate new UUIDs for all records
+  for (const { name } of tables) {
+    const records = await d.getAllAsync<{ id: string }>(`SELECT id FROM ${name}`);
+    for (const { id } of records) {
+      // Skip if already a UUID
+      if (id.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)) continue;
+      await mapId(name, id);
+    }
+  }
+  
+  // Phase 2: Update all IDs and foreign keys in a single transaction
+  await d.execAsync('BEGIN IMMEDIATE');
+  try {
+    // Update primary IDs first
+    for (const { name } of tables) {
+      const mappings = await d.getAllAsync<{ old_id: string; new_id: string }>(
+        `SELECT old_id, new_id FROM id_mapping WHERE table_name = ?`, [name]);
+      for (const { old_id, new_id } of mappings) {
+        await d.runAsync(`UPDATE ${name} SET id = ? WHERE id = ?`, [new_id, old_id]);
+      }
+    }
+    
+    // Update foreign keys
+    for (const { name, fk } of tables) {
+      for (const fkCol of fk) {
+        const parentTable = fkToTable[fkCol];
+        if (!parentTable) continue;
+        
+        const mappings = await d.getAllAsync<{ old_id: string; new_id: string }>(
+          `SELECT old_id, new_id FROM id_mapping WHERE table_name = ?`, [parentTable]);
+        for (const { old_id, new_id } of mappings) {
+          await d.runAsync(`UPDATE ${name} SET ${fkCol} = ? WHERE ${fkCol} = ?`, [new_id, old_id]);
+        }
+      }
+    }
+    
+    await d.execAsync('COMMIT');
+  } catch (e) {
+    await d.execAsync('ROLLBACK').catch(() => {});
+    throw e;
+  }
+  
+  // Cleanup mapping table
+  await d.execAsync('DROP TABLE IF EXISTS id_mapping');
+  
+  // Update schema version
+  await d.execAsync('PRAGMA user_version = 3');
+  console.log('UUID migration complete');
+}
+
 // ---------- default seed data (only when tables are empty) ----------
 async function seedDefaultsIfEmpty() {
   const d = db!;
   const anyCat = await d.getFirstAsync<{ n: number }>(`select count(*) n from categories`);
   if (!anyCat?.n) {
     const itemCats: [string, string, string?][] = [
-      ['cat-grains', 'Grains', 'اناج'], ['cat-pulses', 'Pulses', 'دال'],
-      ['cat-veg', 'Vegetables', 'سبزیاں'], ['cat-meat', 'Meat', 'گوشت'],
-      ['cat-oil', 'Oil & Ghee', 'تیل اور گھی'], ['cat-dairy', 'Dairy', 'دودھ'],
-      ['cat-spices', 'Spices', 'مصالحے'], ['cat-grocery', 'Groceries', 'راشن'],
-      ['cat-breakfast', 'Breakfast Items', 'ناشتہ'], ['cat-bev', 'Beverages', 'مشروبات'],
-      ['cat-other', 'Other', 'دیگر'],
+      ['Grains', 'اناج'], ['Pulses', 'دال'],
+      ['Vegetables', 'سبزیاں'], ['Meat', 'گوشت'],
+      ['Oil & Ghee', 'تیل اور گھی'], ['Dairy', 'دودھ'],
+      ['Spices', 'مصالحے'], ['Groceries', 'راشن'],
+      ['Breakfast Items', 'ناشتہ'], ['Beverages', 'مشروبات'],
+      ['Other', 'دیگر'],
     ];
-    for (const [id, name, name_ur] of itemCats) {
+    for (const [name, name_ur] of itemCats) {
       await d.runAsync(`insert or ignore into categories(id,type,name,name_ur) values(?,?,?,?)`,
-        [id, 'item', name, name_ur ?? null]);
+        [await randomUUID(), 'item', name, name_ur ?? null]);
     }
-    const noteCats: [string, string][] = [
-      ['ncat-general', 'General'], ['ncat-stock', 'Ration Stock'],
-      ['ncat-meal', 'Meal Preparation'], ['ncat-donation', 'Donation'],
-      ['ncat-kitchen', 'Kitchen'], ['ncat-maint', 'Maintenance'],
-      ['ncat-important', 'Important'], ['ncat-other', 'Other'],
+    const noteCats: [string][] = [
+      ['General'], ['Ration Stock'],
+      ['Meal Preparation'], ['Donation'],
+      ['Kitchen'], ['Maintenance'],
+      ['Important'], ['Other'],
     ];
-    for (const [id, name] of noteCats) {
+    for (const [name] of noteCats) {
       await d.runAsync(`insert or ignore into categories(id,type,name,name_ur) values(?,?,?,?)`,
-        [id, 'note', name, null]);
+        [await randomUUID(), 'note', name, null]);
     }
   }
   const anyUnit = await d.getFirstAsync<{ n: number }>(`select count(*) n from units`);
   if (!anyUnit?.n) {
     const units: [string, string, string, string?][] = [
-      ['u-kg', 'kg', 'Kilogram', 'کلوگرام'], ['u-g', 'g', 'Gram', 'گرام'],
-      ['u-l', 'l', 'Litre', 'لیٹر'], ['u-ml', 'ml', 'Millilitre', 'ملی لیٹر'],
-      ['u-pc', 'pc', 'Piece', 'عدد'], ['u-pkt', 'pkt', 'Packet', 'پیکٹ'],
-      ['u-bag', 'bag', 'Bag', 'بوری'], ['u-ctn', 'ctn', 'Carton', 'کارتن'],
-      ['u-doz', 'doz', 'Dozen', 'درجن'],
+      ['kg', 'Kilogram', 'کلوگرام'], ['g', 'Gram', 'گرام'],
+      ['l', 'Litre', 'لیٹر'], ['ml', 'Millilitre', 'ملی لیٹر'],
+      ['pc', 'Piece', 'عدد'], ['pkt', 'Packet', 'پیکٹ'],
+      ['bag', 'Bag', 'بوری'], ['ctn', 'Carton', 'کارتن'],
+      ['doz', 'Dozen', 'درجن'],
     ];
-    for (const [id, code, name, name_ur] of units) {
+    for (const [code, name, name_ur] of units) {
       await d.runAsync(`insert or ignore into units(id,code,name,name_ur,base_unit,conversion_factor) values(?,?,?,?,?,1)`,
-        [id, code, name, name_ur ?? null, code]);
+        [await randomUUID(), code, name, name_ur ?? null, code]);
     }
   }
   const anyWh = await d.getFirstAsync<{ n: number }>(`select count(*) n from warehouses`);
   if (!anyWh?.n) {
-    await d.runAsync(`insert or ignore into warehouses(id,name,name_ur,is_active) values('wh-main','Main Store','مرکزی گودام',1)`);
+    await d.runAsync(`insert or ignore into warehouses(id,name,name_ur,is_active) values(?,?,?,1)`,
+      [await randomUUID(), 'Main Store', 'مرکزی گودام']);
   }
   const defaults: [string, string][] = [
     ['mess_name', 'Mustafai-Mess'], ['mess_name_ur', ''],
@@ -355,76 +485,86 @@ async function seedDefaultsIfEmpty() {
   const anyItem = await d.getFirstAsync<{ n: number }>(`select count(*) n from items`);
   if (!anyItem?.n) {
     const now = new Date().toISOString();
-    const whId = 'wh-main';
     
-    // Ration items with categories and quantities
-    const rationItems: [string, string, string, string, number, string][] = [
+    // Get category and unit IDs by name (since they're now UUIDs)
+    const catMap = new Map((await d.getAllAsync<{ id: string; name: string }>('select id, name from categories where type="item"')).map(c => [c.name, c.id]));
+    const unitMap = new Map((await d.getAllAsync<{ id: string; code: string }>('select id, code from units')).map(u => [u.code, u.id]));
+    const whId = (await d.getFirstAsync<{ id: string }>('select id from warehouses limit 1'))?.id;
+    
+    if (!whId) throw new Error('No warehouse found');
+    
+    // Ration items with categories and quantities (matching user's provided data)
+    const rationItems: [string, string, string, number][] = [
       // Grains (اناج)
-      ['item-rice', 'Rice', 'cat-grains', 'u-kg', 180, 'kg'],
-      ['item-wheat-flour', 'Wheat Flour', 'cat-grains', 'u-kg', 192, 'kg'],
-      ['item-maize-flour', 'Maize Flour', 'cat-grains', 'u-kg', 2, 'kg'],
-      ['item-yellow-maize', 'Yellow Maize', 'cat-grains', 'u-pkt', 15, 'pkt'],
-      ['item-chickpea-flour', 'Chickpea Flour', 'cat-grains', 'u-pkt', 11, 'pkt'],
-      ['item-millet', 'Millet', 'cat-grains', 'u-kg', 500, 'kg'],
-      ['item-wheat-chaff', 'Wheat Chaff', 'cat-grains', 'u-kg', 1200, 'kg'],
-      ['item-oil', 'Oil', 'cat-oil', 'u-l', 45, 'L'],
-      ['item-salt', 'Salt', 'cat-spices', 'u-bag', 1, 'bag'],
-      ['item-sugar', 'Sugar', 'cat-grocery', 'u-kg', 50, 'kg'],
-      ['item-lentils', 'Lentils', 'cat-pulses', 'u-kg', 50, 'kg'],
+      ['Rice', 'Grains', 'kg', 180],
+      ['Wheat Flour', 'Grains', 'kg', 192],
+      ['Maize Flour', 'Grains', 'kg', 2],
+      ['Yellow Maize', 'Grains', 'pkt', 15],
+      ['Chickpea Flour', 'Grains', 'pkt', 11],
+      ['Millet', 'Grains', 'kg', 500],
+      ['Wheat Chaff', 'Grains', 'kg', 1200],
+      ['Oil', 'Grains', 'L', 45],
+      ['Salt', 'Grains', 'bag', 1],
+      ['Sugar', 'Grains', 'kg', 50],
+      ['Lentils', 'Grains', 'kg', 50],
       // Spices (مصالحے)
-      ['item-red-chili', 'Red Chili', 'cat-spices', 'u-pkt', 451, 'pkt'],
-      ['item-black-pepper', 'Black Pepper', 'cat-spices', 'u-pkt', 55, 'pkt'],
-      ['item-green-chili', 'Green Chili', 'cat-veg', 'u-pkt', 25, 'pkt'],
-      ['item-cumin', 'Cumin', 'cat-spices', 'u-pkt', 40, 'pkt'],
-      ['item-fenugreek', 'Fenugreek', 'cat-spices', 'u-pkt', 50, 'pkt'],
-      ['item-turmeric', 'Turmeric', 'cat-spices', 'u-pkt', 80, 'pkt'],
-      ['item-mixed-spices', 'Mixed Spices', 'cat-spices', 'u-pkt', 600, 'pkt'],
-      ['item-coriander', 'Coriander', 'cat-spices', 'u-pkt', 110, 'pkt'],
-      ['item-bay-leaf', 'Bay Leaf', 'cat-spices', 'u-pkt', 50, 'pkt'],
-      ['item-cardamom', 'Cardamom', 'cat-spices', 'u-pkt', 9, 'pkt'],
-      ['item-ginger', 'Ginger', 'cat-spices', 'u-pkt', 8, 'pkt'],
-      ['item-garlic', 'Garlic', 'cat-spices', 'u-pkt', 5, 'pkt'],
-      ['item-nutmeg', 'Nutmeg', 'cat-spices', 'u-pkt', 1, 'pkt'],
-      ['item-cloves', 'Cloves', 'cat-spices', 'u-pkt', 5, 'pkt'],
-      ['item-cinnamon', 'Cinnamon', 'cat-spices', 'u-pkt', 1, 'pkt'],
-      ['item-star-anise', 'Star Anise', 'cat-spices', 'u-pkt', 1, 'pkt'],
-      ['item-mace', 'Mace', 'cat-spices', 'u-pkt', 2, 'pkt'],
+      ['Red Chili', 'Spices', 'pkt', 451],
+      ['Black Pepper', 'Spices', 'pkt', 55],
+      ['Green Chili', 'Spices', 'pkt', 25],
+      ['Cumin', 'Spices', 'pkt', 40],
+      ['Fenugreek', 'Spices', 'pkt', 50],
+      ['Turmeric', 'Spices', 'pkt', 80],
+      ['Mixed Spices', 'Spices', 'pkt', 600],
+      ['Coriander', 'Spices', 'pkt', 110],
+      ['Bay Leaf', 'Spices', 'pkt', 50],
+      ['Cardamom', 'Spices', 'pkt', 9],
+      ['Ginger', 'Spices', 'pkt', 8],
+      ['Garlic', 'Spices', 'pkt', 5],
+      ['Nutmeg', 'Spices', 'pkt', 1],
+      ['Cloves', 'Spices', 'pkt', 5],
+      ['Cinnamon', 'Spices', 'pkt', 1],
+      ['Star Anise', 'Spices', 'pkt', 1],
+      ['Mace', 'Spices', 'pkt', 2],
       // Beans (دالیں)
-      ['item-chickpeas', 'Chickpeas', 'cat-pulses', 'u-kg', 375, 'kg'],
-      ['item-black-chickpeas', 'Black Chickpeas', 'cat-pulses', 'u-kg', 50, 'kg'],
-      ['item-toor-dal', 'Toor Dal', 'cat-pulses', 'u-kg', 300, 'kg'],
-      ['item-masoor-dal', 'Masoor Dal', 'cat-pulses', 'u-kg', 400, 'kg'],
-      ['item-moong-dal', 'Moong Dal', 'cat-pulses', 'u-kg', 125, 'kg'],
-      ['item-urad-dal', 'Urad Dal', 'cat-pulses', 'u-kg', 150, 'kg'],
-      ['item-rajma', 'Rajma', 'cat-pulses', 'u-kg', 100, 'kg'],
-      ['item-lobia', 'Lobia', 'cat-pulses', 'u-kg', 350, 'kg'],
-      ['item-white-chickpeas', 'White Chickpeas', 'cat-pulses', 'u-kg', 6, 'kg'],
-      ['item-sabut-masoor', 'Sabut Masoor', 'cat-pulses', 'u-kg', 11, 'kg'],
-      ['item-chana-dal', 'Chana Dal', 'cat-pulses', 'u-kg', 1, 'kg'],
-      ['item-soybean', 'Soybean', 'cat-pulses', 'u-kg', 2, 'kg'],
-      ['item-moth', 'Moth', 'cat-pulses', 'u-kg', 5, 'kg'],
-      ['item-sabut-urad', 'Sabut Urad', 'cat-pulses', 'u-kg', 14, 'kg'],
-      ['item-chickpea-flour2', 'Chickpea Flour', 'cat-pulses', 'u-kg', 2, 'kg'],
+      ['Chickpeas', 'Beans', 'kg', 375],
+      ['Black Chickpeas', 'Beans', 'kg', 50],
+      ['Toor Dal', 'Beans', 'kg', 300],
+      ['Masoor Dal', 'Beans', 'kg', 400],
+      ['Moong Dal', 'Beans', 'kg', 125],
+      ['Urad Dal', 'Beans', 'kg', 150],
+      ['Rajma', 'Beans', 'kg', 100],
+      ['Lobia', 'Beans', 'kg', 350],
+      ['White Chickpeas', 'Beans', 'kg', 6],
+      ['Sabut Masoor', 'Beans', 'kg', 11],
+      ['Chana Dal', 'Beans', 'kg', 1],
+      ['Soybean', 'Beans', 'kg', 2],
+      ['Moth', 'Beans', 'kg', 5],
+      ['Sabut Urad', 'Beans', 'kg', 14],
+      ['Chickpea Flour', 'Beans', 'kg', 2],
       // Other Items
-      ['item-rice2', 'Rice', 'cat-grains', 'u-kg', 125, 'kg'],
-      ['item-onion', 'Onion', 'cat-veg', 'u-kg', 75, 'kg'],
-      ['item-potato', 'Potato', 'cat-veg', 'u-kg', 100, 'kg'],
-      ['item-eggs', 'Eggs', 'cat-meat', 'u-pc', 50, 'pc'],
-      ['item-tea', 'Tea', 'cat-bev', 'u-kg', 10, 'kg'],
-      ['item-soap', 'Soap', 'cat-other', 'u-ctn', 1, 'ctn'],
-      ['item-tape', 'Tape', 'cat-other', 'u-pkt', 5, 'pkt'],
-      ['item-tape-roll', 'Tape Roll', 'cat-other', 'u-pc', 2, 'pc'],
-      ['item-milk-powder', 'Milk Powder', 'cat-dairy', 'u-g', 200, 'g'],
-      ['item-detergent', 'Detergent', 'cat-other', 'u-pkt', 30, 'pkt'],
-      ['item-bucket', 'Bucket', 'cat-other', 'u-pc', 20, 'pc'],
-      ['item-jug', 'Jug', 'cat-other', 'u-pc', 2, 'pc'],
-      ['item-mug', 'Mug', 'cat-other', 'u-pc', 20, 'pc'],
-      ['item-glass', 'Glass', 'cat-other', 'u-pc', 10, 'pc'],
-      ['item-plate', 'Plate', 'cat-other', 'u-pkt', 1, 'pkt'],
-      ['item-spoon', 'Spoon', 'cat-other', 'u-pkt', 1, 'pkt'],
+      ['Rice', 'Other', 'kg', 125],
+      ['Onion', 'Other', 'kg', 75],
+      ['Potato', 'Other', 'kg', 100],
+      ['Eggs', 'Other', 'pc', 50],
+      ['Tea', 'Other', 'kg', 10],
+      ['Soap', 'Other', 'ctn', 1],
+      ['Tape', 'Other', 'pkt', 5],
+      ['Tape Roll', 'Other', 'pc', 2],
+      ['Milk Powder', 'Other', 'g', 200],
+      ['Detergent', 'Other', 'pkt', 30],
+      ['Bucket', 'Other', 'pc', 20],
+      ['Jug', 'Other', 'pc', 2],
+      ['Mug', 'Other', 'pc', 20],
+      ['Glass', 'Other', 'pc', 10],
+      ['Plate', 'Other', 'pkt', 1],
+      ['Spoon', 'Other', 'pkt', 1],
     ];
 
-    for (const [id, name, catId, unitId, qty, unitCode] of rationItems) {
+    for (const [name, catName, unitCode, qty] of rationItems) {
+      const catId = catMap.get(catName);
+      const unitId = unitMap.get(unitCode);
+      if (!catId || !unitId) continue;
+      const id = await randomUUID();
       await d.runAsync(
         `insert or ignore into items(id,name,category_id,unit_id,created_at) values(?,?,?,?,?)`,
         [id, name, catId, unitId, now]);
@@ -437,57 +577,72 @@ async function seedDefaultsIfEmpty() {
     }
 
     // Recipes for weekly menu
-    const recipes: [string, string, string][] = [
-      ['rec-potato-egg-bhujia', 'Potato Egg Bhujia', 'breakfast'],
-      ['rec-potato-carrot', 'Potato Carrot', 'lunch'],
-      ['rec-haleem', 'Haleem', 'dinner'],
-      ['rec-black-chickpeas', 'Black Chickpeas', 'lunch'],
-      ['rec-potato-spinach', 'Potato Spinach', 'lunch'],
-      ['rec-chickpea-rice', 'Chickpea Rice', 'dinner'],
-      ['rec-milk-baqar-khani', 'Milk Baqar Khani', 'breakfast'],
-      ['rec-potato-chicken', 'Potato Chicken', 'lunch'],
-      ['rec-moong-masoor-dal', 'Moong Masoor Dal', 'dinner'],
-      ['rec-chicken-chickpeas', 'Chicken Chickpeas', 'lunch'],
-      ['rec-karhi-pakora', 'Karhi Pakora', 'dinner'],
-      ['rec-sabut-masoor', 'Sabut Masoor', 'lunch'],
-      ['rec-tea-rusk', 'Tea Rusk', 'breakfast'],
-      ['rec-chicken-biryani', 'Chicken Biryani', 'lunch'],
-      ['rec-dal-pumpkin', 'Dal Pumpkin', 'dinner'],
-      ['rec-shahi-chickpeas', 'Shahi Chickpeas', 'lunch'],
-      ['rec-spinach-turnips', 'Spinach Turnips', 'lunch'],
-      ['rec-dal-rice', 'Dal Rice', 'dinner'],
-      ['rec-rajma', 'Rajma', 'lunch'],
-      ['rec-potato-mutton', 'Potato Mutton', 'dinner'],
+    const recipes: [string, string][] = [
+      ['Potato Egg Bhujia', 'breakfast'],
+      ['Potato Carrot', 'lunch'],
+      ['Haleem', 'dinner'],
+      ['Black Chickpeas', 'lunch'],
+      ['Potato Spinach', 'lunch'],
+      ['Chickpea Rice', 'dinner'],
+      ['Milk Baqar Khani', 'breakfast'],
+      ['Potato Chicken', 'lunch'],
+      ['Moong Masoor Dal', 'dinner'],
+      ['Chicken Chickpeas', 'lunch'],
+      ['Karhi Pakora', 'dinner'],
+      ['Sabut Masoor', 'lunch'],
+      ['Tea Rusk', 'breakfast'],
+      ['Chicken Biryani', 'lunch'],
+      ['Dal Pumpkin', 'dinner'],
+      ['Shahi Chickpeas', 'lunch'],
+      ['Spinach Turnips', 'lunch'],
+      ['Dal Rice', 'dinner'],
+      ['Rajma', 'lunch'],
+      ['Potato Mutton', 'dinner'],
     ];
 
-    for (const [id, name, mealType] of recipes) {
+    const recipeMap = new Map<string, string>();
+    for (const [name, mealType] of recipes) {
+      const id = await randomUUID();
+      recipeMap.set(name, id);
       await d.runAsync(
         `insert or ignore into recipes(id,name,meal_type,base_servings,created_at) values(?,?,?,100,?)`,
         [id, name, mealType, now]);
     }
 
-    // Meal plans for 7 days
-    const weeklyMenu: [string, string, string[]][] = [
-      ['2026-12-29', 'Monday', ['rec-potato-egg-bhujia', 'rec-potato-carrot', 'rec-haleem']],
-      ['2026-12-30', 'Tuesday', ['rec-black-chickpeas', 'rec-potato-spinach', 'rec-chickpea-rice']],
-      ['2026-12-31', 'Wednesday', ['rec-milk-baqar-khani', 'rec-potato-chicken', 'rec-moong-masoor-dal']],
-      ['2027-01-01', 'Thursday', ['rec-chicken-chickpeas', 'rec-karhi-pakora', 'rec-sabut-masoor']],
-      ['2027-01-02', 'Friday', ['rec-tea-rusk', 'rec-chicken-biryani', 'rec-dal-pumpkin']],
-      ['2027-01-03', 'Saturday', ['rec-shahi-chickpeas', 'rec-spinach-turnips', 'rec-karhi-pakora']],
-      ['2027-01-04', 'Sunday', ['rec-dal-rice', 'rec-rajma', 'rec-potato-mutton']],
+    // Meal plans for 7 days (starting from current Monday)
+    const todayDate = new Date();
+    const dayOfWeek = todayDate.getDay();
+    const monday = new Date(todayDate);
+    monday.setDate(todayDate.getDate() - (dayOfWeek === 0 ? 6 : dayOfWeek - 1)); // Get Monday
+    
+    const weeklyMenu: [string, string[]][] = [
+      ['Monday', ['Potato Egg Bhujia', 'Potato Carrot', 'Haleem']],
+      ['Tuesday', ['Black Chickpeas', 'Potato Spinach', 'Chickpea Rice']],
+      ['Wednesday', ['Milk Baqar Khani', 'Potato Chicken', 'Moong Masoor Dal']],
+      ['Thursday', ['Chicken Chickpeas', 'Karhi Pakora', 'Sabut Masoor']],
+      ['Friday', ['Tea Rusk', 'Chicken Biryani', 'Dal Pumpkin']],
+      ['Saturday', ['Shahi Chickpeas', 'Spinach Turnips', 'Karhi Pakora']],
+      ['Sunday', ['Dal Rice', 'Rajma', 'Potato Mutton']],
     ];
 
-    for (const [date, day, recipeIds] of weeklyMenu) {
-      for (let i = 0; i < recipeIds.length; i++) {
-        const recipeId = recipeIds[i];
+    for (let dayIdx = 0; dayIdx < weeklyMenu.length; dayIdx++) {
+      const [day, recipeNames] = weeklyMenu[dayIdx];
+      const date = new Date(monday);
+      date.setDate(monday.getDate() + dayIdx);
+      const dateStr = date.toISOString().slice(0, 10);
+      
+      for (let i = 0; i < recipeNames.length; i++) {
+        const recipeName = recipeNames[i];
+        const recipeId = recipeMap.get(recipeName);
+        if (!recipeId) continue;
         const mealType = i === 0 ? 'breakfast' : (i === 1 ? 'lunch' : 'dinner');
-        const planId = `plan-${date}-${mealType}`;
+        const planId = await randomUUID();
         await d.runAsync(
           `insert or ignore into meal_plans(id,meal_date,meal_type,expected_people,status,created_at) values(?,?,?,?,?,?)`,
-          [planId, date, mealType, 100, 'planned', now]);
+          [planId, dateStr, mealType, 100, 'planned', now]);
         await d.runAsync(
           `insert or ignore into meal_plan_dishes(id,plan_id,recipe_id,sort_order) values(?,?,?,?)`,
-          [`${planId}:d0`, planId, recipeId, 0]);
+          [await randomUUID(), planId, recipeId, 0]);
       }
     }
   }
@@ -533,6 +688,118 @@ export function onDbChange(l: () => void): () => void {
 export function notifyDbChange() {
   changeListeners.forEach(l => { try { l(); } catch {} });
 }
+
+// ---------- sync outbox triggers (internal to avoid circular dependency) ----------
+async function dropSyncTriggersInternal() {
+  const d = db!;
+  const tables = [
+    'categories', 'units', 'warehouses', 'items', 'recipes', 'recipe_ingredients',
+    'meal_plans', 'meal_plan_dishes', 'weekly_menu_templates',
+    'weekly_menu_template_meals', 'weekly_menu_template_dishes',
+    'meal_plan_overrides', 'stock_movements', 'receipts', 'stock_issues',
+    'meals', 'receipt_items', 'stock_issue_items', 'meal_dishes',
+    'meal_consumptions', 'meal_returns', 'wastage', 'stock_adjustments',
+    'stock_transfers', 'notes', 'stock_balances'
+  ];
+
+  for (const table of tables) {
+    await d.execAsync(`DROP TRIGGER IF EXISTS sync_outbox_${table}_insert`);
+    await d.execAsync(`DROP TRIGGER IF EXISTS sync_outbox_${table}_update`);
+    await d.execAsync(`DROP TRIGGER IF EXISTS sync_outbox_${table}_delete`);
+  }
+}
+
+async function initSyncOutboxInternal() {
+  const d = db!;
+
+  // Create outbox table
+  await d.execAsync(`
+    CREATE TABLE IF NOT EXISTS sync_outbox (
+      id TEXT PRIMARY KEY,
+      table_name TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      mess_code TEXT NOT NULL,
+      data TEXT,
+      created_at TEXT NOT NULL,
+      synced_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_outbox_synced ON sync_outbox(synced_at);
+  `);
+
+  // Drop existing triggers first (idempotent)
+  await dropSyncTriggersInternal();
+
+  // Add triggers for all synced tables (excluding stock_balances - computed table)
+  const tables = [
+    'items', 'categories', 'units', 'warehouses', 'recipes', 'recipe_ingredients',
+    'meal_plans', 'meal_plan_dishes', 'weekly_menu_templates',
+    'weekly_menu_template_meals', 'weekly_menu_template_dishes',
+    'meal_plan_overrides', 'stock_movements', 'receipts', 'stock_issues',
+    'meals', 'receipt_items', 'stock_issue_items', 'meal_dishes',
+    'meal_consumptions', 'meal_returns', 'wastage', 'stock_adjustments',
+    'stock_transfers', 'notes'
+  ];
+
+  for (const table of tables) {
+    // Get table columns
+    const cols = await d.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
+    // Filter out columns that don't exist in Supabase schema
+    // Different tables have different columns, so filter carefully
+    const colNames = cols.map(c => c.name).filter(n => 
+      n !== 'created_at' && 
+      n !== 'updated_at' &&
+      n !== 'created_by' &&
+      n !== 'org_id' &&
+      n !== 'parent_id' &&
+      n !== 'planned_servings' &&
+      n !== 'status' &&
+      n !== 'warehouse_id' &&
+      n !== 'recipe_id' &&
+      n !== 'custom_name'
+    );
+
+    // Insert trigger
+    await d.execAsync(`
+      CREATE TRIGGER IF NOT EXISTS sync_outbox_${table}_insert AFTER INSERT ON ${table}
+      BEGIN
+        INSERT INTO sync_outbox (id, table_name, operation, record_id, mess_code, data, created_at)
+        VALUES (lower(hex(randomblob(16))), '${table}', 'create', NEW.id,
+          (SELECT value FROM app_settings WHERE key='mess_code'),
+          json_object(${colNames.map(c => `'${c}', NEW.${c}`).join(', ')}),
+          datetime('now'));
+      END;
+    `);
+
+    // Update trigger
+    await d.execAsync(`
+      CREATE TRIGGER IF NOT EXISTS sync_outbox_${table}_update AFTER UPDATE ON ${table}
+      BEGIN
+        INSERT INTO sync_outbox (id, table_name, operation, record_id, mess_code, data, created_at)
+        VALUES (lower(hex(randomblob(16))), '${table}', 'update', NEW.id,
+          (SELECT value FROM app_settings WHERE key='mess_code'),
+          json_object(${colNames.map(c => `'${c}', NEW.${c}`).join(', ')}),
+          datetime('now'));
+      END;
+    `);
+
+    // Delete trigger
+    await d.execAsync(`
+      CREATE TRIGGER IF NOT EXISTS sync_outbox_${table}_delete AFTER DELETE ON ${table}
+      BEGIN
+        INSERT INTO sync_outbox (id, table_name, operation, record_id, mess_code, data, created_at)
+        VALUES (lower(hex(randomblob(16))), '${table}', 'delete', OLD.id,
+          (SELECT value FROM app_settings WHERE key='mess_code'),
+          json_object('id', OLD.id),
+          datetime('now'));
+      END;
+    `);
+  }
+}
+
+// Export these for external use (sync.ts, importBackup, etc.)
+export const dropSyncTriggers = dropSyncTriggersInternal;
+export const initSyncOutbox = () => initSyncOutboxInternal();
 
 // ---------- settings ----------
 export async function settingGet(key: string): Promise<string> {
@@ -1136,13 +1403,73 @@ export async function noteDelete(id: string) {
   notifyDbChange();
 }
 
+// ---------- backup/restore ----------
+export async function exportBackup(): Promise<any> {
+  const tables = [
+    'categories', 'units', 'warehouses', 'items', 'stock_balances', 'stock_movements',
+    'receipts', 'receipt_items', 'stock_issues', 'stock_issue_items', 'wastage',
+    'stock_adjustments', 'stock_transfers', 'recipes', 'recipe_ingredients',
+    'meal_plans', 'meal_plan_dishes', 'weekly_menu_templates', 'weekly_menu_template_meals',
+    'weekly_menu_template_dishes', 'meal_plan_overrides', 'meals', 'meal_dishes',
+    'meal_consumptions', 'meal_returns', 'notes', 'app_settings'
+  ];
+  
+  const backup: any = {
+    version: 3,
+    exported_at: new Date().toISOString(),
+    data: {} as Record<string, any[]>
+  };
+  
+  for (const table of tables) {
+    backup.data[table] = await all(`SELECT * FROM ${table}`);
+  }
+  
+  return backup;
+}
+
+export async function importBackup(backup: any): Promise<void> {
+  const db = getDb();
+  
+  // Drop triggers to avoid adding to outbox during import
+  await dropSyncTriggers();
+  
+  try {
+    await db.execAsync('BEGIN IMMEDIATE');
+    
+    for (const [table, records] of Object.entries(backup.data || {})) {
+      if (!Array.isArray(records)) continue;
+      
+      for (const record of records as any[]) {
+        const columns = Object.keys(record);
+        const values = columns.map(c => record[c]);
+        const placeholders = columns.map(() => '?').join(', ');
+        
+        await db.runAsync(
+          `INSERT OR REPLACE INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})`,
+          values
+        );
+      }
+    }
+    
+    await db.execAsync('COMMIT');
+    notifyDbChange();
+  } catch (e) {
+    await db.execAsync('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    await initSyncOutbox();
+  }
+}
+
 // ---------- catalog helpers ----------
 
 export async function defaultWarehouseId(): Promise<string> {
   const w = await get<any>(`select id from warehouses where is_active=1 order by rowid limit 1`);
   if (w) return w.id;
-  await exec(`insert into warehouses(id,name,name_ur,is_active) values('wh-main','Main Store','مرکزی گودام',1)`);
-  return 'wh-main';
+  const id = await randomUUID();
+  await exec(`insert into warehouses(id,name,name_ur,is_active) values(?,?,?,1)`,
+    [id, 'Main Store', 'مرکزی گودام']);
+  return id;
 }
 
 export async function listItems(q?: string, categoryId?: string, status?: string) {
@@ -1576,8 +1903,15 @@ export async function rebuildStockBalances() {
         END) as qty,
         datetime('now') as updated_at
     FROM stock_movements sm
-    WHERE sm.deleted_at IS NULL
     GROUP BY sm.item_id, sm.warehouse_id;
   `);
   console.log('Stock balances rebuilt from movements');
+}
+
+export async function checkForeignKeys(): Promise<any[]> {
+  const d = db!;
+  await d.execAsync('PRAGMA foreign_keys = ON');
+  const violations = await d.getAllAsync('PRAGMA foreign_key_check');
+  await d.execAsync('PRAGMA foreign_keys = OFF');
+  return violations;
 }
