@@ -30,12 +30,13 @@ const STOCK_TABLES = [
 ];
 
 // SQLite-only columns that don't exist in Supabase schema
+// These are legacy columns that should not be synced
 const EXCLUDE_FROM_UPLOAD: Record<string, string[]> = {
-  categories: ['org_id'],
-  units: ['org_id'],
-  warehouses: ['org_id', 'type'],
-  items: ['warehouse_id', 'current_quantity', 'min_threshold', 'image_url'],
-  recipes: ['org_id'],
+  categories: ['org_id', 'type'], // org_id is legacy multi-tenant, type is legacy
+  units: ['org_id'], // org_id is legacy multi-tenant
+  warehouses: ['org_id', 'type'], // org_id is legacy multi-tenant, type is legacy
+  items: ['warehouse_id', 'current_quantity', 'min_threshold'], // warehouse_id is legacy, current_quantity/min_threshold are computed
+  recipes: ['org_id'], // org_id is legacy multi-tenant
 };
 
 // No column renames - Supabase schema matches SQLite exactly
@@ -88,6 +89,9 @@ class SyncService {
     this.messCode = code;
     this.stopPeriodicSync();
     if (code) {
+      // Sync immediately when mess code is set
+      this.syncQuietly();
+      // Then sync every 30 seconds
       this.syncInterval = setInterval(() => this.syncQuietly(), SYNC_INTERVAL_MS);
     }
   }
@@ -114,16 +118,21 @@ class SyncService {
   private async runSync(): Promise<void> {
     if (!this.isOnline) return;
     this.lastError = null;
+    const startTime = Date.now();
+    console.log(`Sync: starting at ${new Date().toISOString()}`);
+    
     try {
       await this.pushLocalChanges();
       await this.pullRemoteChanges();
       await cleanupSyncOutbox();
       await this.updateDeviceSyncTime();
       await AsyncStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
+      const duration = Date.now() - startTime;
+      console.log(`Sync: completed successfully in ${duration}ms`);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       this.lastError = msg;
-      console.log('Sync failed:', msg);
+      console.log(`Sync: failed after ${Date.now() - startTime}ms - ${msg}`);
       if (/schema cache|does not exist/i.test(msg)) await this.printSchemaSql();
       throw e;
     } finally {
@@ -175,6 +184,9 @@ end if; end $$;`);
   }
 
   private async pushLocalChanges(): Promise<void> {
+    let totalPushed = 0;
+    let totalDeleted = 0;
+    
     // Push in SYNC_TABLES order (parents before children)
     for (const table of SYNC_TABLES) {
       let lastFirstId = '';
@@ -191,7 +203,10 @@ end if; end $$;`);
         
         if (createOps.length > 0) {
           await this.pushBatchOperations(table, createOps);
+          // Only mark synced after successful upload
           for (const op of createOps) await markSynced(op.id);
+          totalPushed += createOps.length;
+          console.log(`Sync: pushed ${createOps.length} records to ${table}`);
         }
         
         if (deleteOps.length > 0) {
@@ -199,8 +214,14 @@ end if; end $$;`);
             await this.pushOperation(op);
             await markSynced(op.id);
           }
+          totalDeleted += deleteOps.length;
+          console.log(`Sync: deleted ${deleteOps.length} records from ${table}`);
         }
       }
+    }
+    
+    if (totalPushed > 0 || totalDeleted > 0) {
+      console.log(`Sync: push complete - ${totalPushed} uploaded, ${totalDeleted} deleted`);
     }
   }
 
@@ -391,6 +412,7 @@ end if; end $$;`);
 
   async markAsJoiningDevice(): Promise<void> {
     await AsyncStorage.setItem(IS_SOURCE_DEVICE_KEY, 'false');
+    await this.resetSyncCursors(); // Reset cursors to download all data from start
     await getDb().execAsync('DELETE FROM sync_outbox');
   }
 
@@ -441,9 +463,10 @@ end if; end $$;`);
 
   async getDetailedStatus(): Promise<SyncStatus> {
     const pending = await getPendingSyncOps(this.messCode);
+    const lastSync = await AsyncStorage.getItem(LAST_SYNC_KEY);
     return {
       isOnline: this.isOnline,
-      lastSyncTime: await AsyncStorage.getItem(LAST_SYNC_KEY),
+      lastSyncTime: lastSync,
       pendingChanges: pending.length,
       lastError: this.lastError,
     };

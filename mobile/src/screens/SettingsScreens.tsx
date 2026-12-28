@@ -68,7 +68,7 @@ export function SettingsScreen({ navigation }: any) {
     
     // Subscribe to sync status changes
     const unsubscribe = syncService.onStatusChange((s) => {
-      setLastSync(s.lastSyncTime || '');
+      setLastSync(s.lastSyncTime ? new Date(s.lastSyncTime).toLocaleString() : 'Never');
       setIsOnline(s.isOnline);
       setPendingChanges(s.pendingChanges);
       setSyncError(s.lastError);
