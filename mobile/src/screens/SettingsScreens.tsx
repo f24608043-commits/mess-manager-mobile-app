@@ -43,6 +43,7 @@ export function SettingsScreen({ navigation }: any) {
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState('');
   const [lastSync, setLastSync] = useState('');
+  const [lastAttemptedSync, setLastAttemptedSync] = useState('');
   const [isOnline, setIsOnline] = useState(true);
   const [pendingChanges, setPendingChanges] = useState(0);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -50,6 +51,8 @@ export function SettingsScreen({ navigation }: any) {
   const [joinCode, setJoinCode] = useState('');
   const [messDevices, setMessDevices] = useState<any[]>([]);
   const [fkViolations, setFkViolations] = useState<any[]>([]);
+  const [uploadedCount, setUploadedCount] = useState(0);
+  const [downloadedCount, setDownloadedCount] = useState(0);
 
   useQuery(async () => {
     const loadedMessName = await settingGet('mess_name');
@@ -70,6 +73,7 @@ export function SettingsScreen({ navigation }: any) {
     
     // Get initial sync status
     const status = await syncService.getDetailedStatus();
+    const syncState = await db.getSyncState();
     const formatLastSync = (dateStr: string | null) => {
       if (!dateStr) return 'Never';
       try {
@@ -79,16 +83,19 @@ export function SettingsScreen({ navigation }: any) {
       }
     };
     setLastSync(formatLastSync(status.lastSyncTime));
+    setLastAttemptedSync(formatLastSync(syncState?.last_attempted_sync_at || null));
     setIsOnline(status.isOnline);
     setPendingChanges(status.pendingChanges);
     setSyncError(status.lastError);
     
     // Subscribe to sync status changes
-    const unsubscribe = syncService.onStatusChange((s) => {
+    const unsubscribe = syncService.onStatusChange(async (s) => {
       setLastSync(formatLastSync(s.lastSyncTime));
       setIsOnline(s.isOnline);
       setPendingChanges(s.pendingChanges);
       setSyncError(s.lastError);
+      const updatedSyncState = await db.getSyncState();
+      setLastAttemptedSync(formatLastSync(updatedSyncState?.last_attempted_sync_at || null));
     });
     
     // Load mess devices if sync is enabled
@@ -278,8 +285,12 @@ export function SettingsScreen({ navigation }: any) {
     try {
       await syncService.manualSync();
       console.log('Settings: manualSync completed successfully');
-      
-      // Refresh Last Sync display directly after successful sync
+      setMsg('Sync successful');
+    } catch (e: any) {
+      console.error('Settings: manualSync failed', e);
+      setMsg('Sync failed: ' + (e?.message || e));
+    } finally {
+      // Refresh status on both success and failure
       const status = await syncService.getDetailedStatus();
       const formatLastSync = (dateStr: string | null) => {
         if (!dateStr) return 'Never';
@@ -293,11 +304,6 @@ export function SettingsScreen({ navigation }: any) {
       setPendingChanges(status.pendingChanges);
       setSyncError(status.lastError);
       
-      setMsg('Sync successful');
-    } catch (e: any) {
-      console.error('Settings: manualSync failed', e);
-      setMsg('Sync failed: ' + (e?.message || e));
-    } finally {
       setSyncing(false);
       setTimeout(() => setSyncStatus(''), 3000);
       setTimeout(() => setMsg(''), 3000);
@@ -313,6 +319,79 @@ export function SettingsScreen({ navigation }: any) {
     } else {
       Alert.alert('No Violations', 'No foreign key violations found.');
     }
+  };
+
+  const clearStuckOps = async () => {
+    Alert.alert(
+      'Clear Stuck Operations',
+      `This will clear ${pendingChanges} pending sync operations. Use this only if sync is stuck due to errors. Continue?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Clear', style: 'destructive', onPress: async () => {
+          setSyncing(true);
+          setSyncStatus('Clearing stuck operations...');
+          try {
+            const cleared = await syncService.clearStuckOperations();
+            setMsg(`Cleared ${cleared} stuck operations`);
+            // Refresh pending changes count
+            const status = await syncService.getDetailedStatus();
+            setPendingChanges(status.pendingChanges);
+          } catch (e: any) {
+            setMsg('Failed to clear: ' + (e?.message || e));
+          } finally {
+            setSyncing(false);
+            setTimeout(() => setSyncStatus(''), 3000);
+            setTimeout(() => setMsg(''), 3000);
+          }
+        }},
+      ]
+    );
+  };
+
+  const inspectPendingOps = async () => {
+    setSyncing(true);
+    setSyncStatus('Inspecting pending operations...');
+    try {
+      const details = await syncService.inspectPendingOperations();
+      console.log('Pending operations details:', details);
+      Alert.alert(
+        'Pending Operations',
+        `Total: ${details.total}\n\nBy Table:\n${Object.entries(details.byTable).map(([table, count]) => `${table}: ${count}`).join('\n')}\n\nCheck console for sample data.`,
+        [{ text: 'OK' }]
+      );
+    } catch (e: any) {
+      setMsg('Failed to inspect: ' + (e?.message || e));
+    } finally {
+      setSyncing(false);
+      setTimeout(() => setSyncStatus(''), 3000);
+    }
+  };
+
+  const repairStuckOps = async () => {
+    Alert.alert(
+      'Repair Stuck Operations',
+      `This will repair ${pendingChanges} pending sync operations by removing obsolete fields (like old 'type' column) while preserving valid business data. Continue?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Repair', style: 'default', onPress: async () => {
+          setSyncing(true);
+          setSyncStatus('Repairing stuck operations...');
+          try {
+            const repaired = await syncService.repairStuckOperations();
+            setMsg(`Repaired ${repaired} operations`);
+            // Refresh pending changes count
+            const status = await syncService.getDetailedStatus();
+            setPendingChanges(status.pendingChanges);
+          } catch (e: any) {
+            setMsg('Failed to repair: ' + (e?.message || e));
+          } finally {
+            setSyncing(false);
+            setTimeout(() => setSyncStatus(''), 3000);
+            setTimeout(() => setMsg(''), 3000);
+          }
+        }},
+      ]
+    );
   };
 
   const leaveMess = async () => {
@@ -425,24 +504,34 @@ export function SettingsScreen({ navigation }: any) {
                 </TouchableOpacity>
               </View>
             )}
-            <Muted style={{ marginBottom: 4 }}>
-              Last sync: {lastSync ? new Date(lastSync).toLocaleString() : 'Never'}
-            </Muted>
-            {pendingChanges > 0 && (
-              <Muted style={{ color: colors.orange, marginBottom: 4 }}>
-                {pendingChanges} pending change{pendingChanges > 1 ? 's' : ''}
+            <View style={{ marginBottom: 8 }}>
+              <Muted style={{ marginBottom: 2 }}>
+                Status: {syncing ? 'Synchronizing...' : isOnline ? (lastSync !== 'Never' ? 'Up to Date' : 'Connected — Not Yet Synchronized') : 'Offline'}
               </Muted>
-            )}
-            {syncError && (
-              <Muted style={{ color: colors.red, marginBottom: 8 }}>
-                Error: {syncError}
+              <Muted style={{ marginBottom: 2 }}>
+                Last successful: {lastSync}
               </Muted>
-            )}
-            {syncStatus ? (
-              <Muted style={{ color: syncStatus.includes('failed') ? colors.red : colors.primary, marginBottom: 8 }}>
-                {syncStatus}
-              </Muted>
-            ) : null}
+              {lastAttemptedSync && lastAttemptedSync !== 'Never' && lastAttemptedSync !== lastSync && (
+                <Muted style={{ marginBottom: 2 }}>
+                  Last attempted: {lastAttemptedSync}
+                </Muted>
+              )}
+              {pendingChanges > 0 && (
+                <Muted style={{ color: colors.orange, marginBottom: 2 }}>
+                  {pendingChanges} pending change{pendingChanges > 1 ? 's' : ''}
+                </Muted>
+              )}
+              {syncError && (
+                <Muted style={{ color: colors.red, marginBottom: 2 }}>
+                  Last error: {syncError}
+                </Muted>
+              )}
+              {messDevices.length > 0 && (
+                <Muted style={{ marginBottom: 2 }}>
+                  Connected devices: {messDevices.filter(d => d.is_online).length} online, {messDevices.length} total
+                </Muted>
+              )}
+            </View>
             <Btn 
               small 
               label={syncing ? 'Syncing...' : 'Sync Now'} 
@@ -470,6 +559,39 @@ export function SettingsScreen({ navigation }: any) {
                 disabled={syncing}
               />
             </View>
+            <View style={{ marginTop: 8 }}>
+              <Btn 
+                small 
+                outline 
+                label="Inspect Pending Operations" 
+                icon="search-outline"
+                onPress={inspectPendingOps}
+                disabled={syncing}
+              />
+            </View>
+            <View style={{ marginTop: 8 }}>
+              <Btn 
+                small 
+                outline 
+                label="Repair Stuck Operations" 
+                icon="build-outline"
+                onPress={repairStuckOps}
+                disabled={syncing}
+              />
+            </View>
+            {pendingChanges > 0 && (
+              <View style={{ marginTop: 8 }}>
+                <Btn 
+                  small 
+                  outline 
+                  label="Clear Stuck Operations" 
+                  icon="trash-outline"
+                  color={colors.red}
+                  onPress={clearStuckOps}
+                  disabled={syncing}
+                />
+              </View>
+            )}
             
             {messDevices.length > 0 && (
               <View style={{ marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: colors.border }}>

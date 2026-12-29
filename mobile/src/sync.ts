@@ -4,8 +4,9 @@ import NetInfo from '@react-native-community/netinfo';
 import { randomUUID } from 'expo-crypto';
 import { Platform } from 'react-native';
 import { supabase } from './supabaseClient';
-import { getDb, rebuildStockBalances, dropSyncTriggers, initSyncOutbox } from './db';
-import { getPendingSyncOps, markSynced, cleanupSyncOutbox } from './syncOutbox';
+import { getDb, rebuildStockBalances, dropSyncTriggers, initSyncOutbox, getSyncState, updateSyncState, clearSyncState, logSyncDiagnostic, getRecentSyncDiagnostics, clearOldSyncDiagnostics } from './db';
+import { getPendingSyncOps, markSynced, cleanupSyncOutbox, clearPendingSyncOps, getPendingSyncOpsDetails, repairStuckOperations } from './syncOutbox';
+import { getUploadColumns, repairPayload, isValidUploadColumn } from './sync/syncSchema';
 
 const LAST_SYNC_KEY = '@last_sync';
 const SERVER_SEQ_KEY = '@server_seq';
@@ -29,14 +30,14 @@ const STOCK_TABLES = [
   'wastage', 'stock_adjustments', 'stock_transfers', 'meal_consumptions', 'meal_returns',
 ];
 
-// SQLite-only columns that don't exist in Supabase schema
-// These are legacy/computed columns that should not be synced
+// Legacy exclusion list - now replaced by syncSchema registry
+// Kept for reference but no longer used in pushLocalChanges
 const EXCLUDE_FROM_UPLOAD: Record<string, string[]> = {
-  categories: ['org_id', 'parent_id'], // org_id is legacy multi-tenant, parent_id not in SQLite schema
-  units: ['org_id'], // org_id is legacy multi-tenant
-  warehouses: ['org_id'], // org_id is legacy multi-tenant
-  items: ['warehouse_id', 'current_quantity', 'min_threshold'], // warehouse_id is legacy, current_quantity/min_threshold are computed
-  recipes: ['org_id'], // org_id is legacy multi-tenant
+  categories: ['org_id', 'parent_id'],
+  units: ['org_id'],
+  warehouses: ['org_id', 'type'],
+  items: ['warehouse_id', 'current_quantity', 'min_threshold'],
+  recipes: ['org_id'],
 };
 
 // No column renames - Supabase schema matches SQLite exactly
@@ -89,11 +90,16 @@ class SyncService {
   setMessCode(code: string) {
     this.messCode = code;
     this.stopPeriodicSync();
+    this.stopHeartbeat();
     if (code) {
+      // Update sync with active mess code
+      updateSyncState({ active_mess_code: code }).catch(e => console.error('Failed to update sync state:', e));
       // Sync immediately when mess code is set
       this.syncQuietly();
       // Then sync every 30 seconds
       this.syncInterval = setInterval(() => this.syncQuietly(), SYNC_INTERVAL_MS);
+      // Start heartbeat for device tracking
+      this.startHeartbeat();
     }
   }
 
@@ -157,22 +163,107 @@ class SyncService {
     this.lastError = null;
     const startTime = Date.now();
     const timestamp = new Date().toISOString();
-    console.log(`Sync: starting at ${timestamp}, messCode=${this.messCode}`);
+    const runId = randomUUID();
+    const deviceId = await this.getDeviceId();
+    
+    console.log(`Sync: starting at ${timestamp}, messCode=${this.messCode}, runId=${runId}`);
+    
+    // Record sync attempt
+    await updateSyncState({
+      last_attempted_sync_at: timestamp,
+      last_sync_error: null,
+    });
+    
+    // Log sync start
+    await logSyncDiagnostic({
+      run_id: runId,
+      mess_code: this.messCode,
+      device_id: deviceId,
+      stage: 'SYNC_START',
+      status: 'STARTED',
+      details: `Starting sync at ${timestamp}`,
+    });
     
     try {
+      await logSyncDiagnostic({
+        run_id: runId,
+        mess_code: this.messCode,
+        device_id: deviceId,
+        stage: 'PUSH_STARTED',
+        status: 'STARTED',
+        details: 'Starting to push local changes',
+      });
+      
       await this.pushLocalChanges();
+      
+      await logSyncDiagnostic({
+        run_id: runId,
+        mess_code: this.messCode,
+        device_id: deviceId,
+        stage: 'PUSH_COMPLETED',
+        status: 'COMPLETED',
+        details: 'Local changes pushed successfully',
+      });
+      
+      await logSyncDiagnostic({
+        run_id: runId,
+        mess_code: this.messCode,
+        device_id: deviceId,
+        stage: 'PULL_STARTED',
+        status: 'STARTED',
+        details: 'Starting to pull remote changes',
+      });
+      
       await this.pullRemoteChanges();
+      
+      await logSyncDiagnostic({
+        run_id: runId,
+        mess_code: this.messCode,
+        device_id: deviceId,
+        stage: 'PULL_COMPLETED',
+        status: 'COMPLETED',
+        details: 'Remote changes pulled successfully',
+      });
+      
       await cleanupSyncOutbox();
       await this.updateDeviceSyncTime();
+      
       // Only update Last Sync timestamp after successful completion
-      await AsyncStorage.setItem(LAST_SYNC_KEY, timestamp);
-      const duration = Date.now() - startTime;
-      console.log(`Sync: completed successfully in ${duration}ms, timestamp=${timestamp}`);
+      await updateSyncState({
+        last_successful_sync_at: timestamp,
+        last_sync_error: null,
+      });
+      
+      await logSyncDiagnostic({
+        run_id: runId,
+        mess_code: this.messCode,
+        device_id: deviceId,
+        stage: 'SYNC_COMPLETED',
+        status: 'COMPLETED',
+        details: `Sync completed successfully in ${Date.now() - startTime}ms`,
+      });
+      
+      console.log(`Sync: completed successfully in ${Date.now() - startTime}ms, timestamp=${timestamp}`);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       this.lastError = msg;
       console.log(`Sync: failed after ${Date.now() - startTime}ms - ${msg}`);
-      // Do NOT update Last Sync timestamp on failure
+      
+      // Record error but preserve previous successful timestamp
+      await updateSyncState({
+        last_sync_error: msg,
+      });
+      
+      await logSyncDiagnostic({
+        run_id: runId,
+        mess_code: this.messCode,
+        device_id: deviceId,
+        stage: 'SYNC_FAILED',
+        status: 'FAILED',
+        error_message: msg,
+        details: `Sync failed after ${Date.now() - startTime}ms`,
+      });
+      
       if (/schema cache|does not exist/i.test(msg)) await this.printSchemaSql();
       throw e;
     } finally {
@@ -267,16 +358,18 @@ end if; end $$;`);
 
   private async pushBatchOperations(table: string, ops: any[]): Promise<void> {
     const batchSize = 100;
-    const excludeCols = EXCLUDE_FROM_UPLOAD[table] || [];
+    const validColumns = getUploadColumns(table);
     
     for (let i = 0; i < ops.length; i += batchSize) {
       const batch = ops.slice(i, i + batchSize);
       const records = batch.map(op => {
         const parsed = JSON.parse(op.data);
-        // Map column names for Supabase, excluding SQLite-only columns
+        // Repair payload against current schema (removes obsolete fields)
+        const repaired = repairPayload(table, parsed);
+        // Map column names for Supabase, using only valid upload columns
         const mapped: any = {};
-        for (const [k, v] of Object.entries(parsed)) {
-          if (!excludeCols.includes(k)) {
+        for (const [k, v] of Object.entries(repaired)) {
+          if (validColumns.includes(k)) {
             mapped[cloudName(table, k)] = v;
           }
         }
@@ -299,9 +392,16 @@ end if; end $$;`);
       result = await supabase.from(table)
         .update({ deleted_at: new Date().toISOString() }).eq('id', record_id);
     } else {
+      const parsed = data ? JSON.parse(data) : {};
+      // Repair payload against current schema (removes obsolete fields)
+      const repaired = repairPayload(table, parsed);
+      const validColumns = getUploadColumns(table);
+      
       const row: any = {};
-      for (const [col, value] of Object.entries(data ? JSON.parse(data) : {})) {
-        row[cloudName(table, col)] = value;
+      for (const [col, value] of Object.entries(repaired)) {
+        if (validColumns.includes(col)) {
+          row[cloudName(table, col)] = value;
+        }
       }
       delete row.server_seq;
       row.mess_code = this.messCode;
@@ -432,16 +532,60 @@ end if; end $$;`);
     if (!this.messCode) return;
     const deviceId = await this.getDeviceId();
     const deviceName = Platform.OS + ' Device';
+    const now = new Date().toISOString();
     
     try {
       await supabase.from('mess_devices').upsert({
         mess_code: this.messCode,
         device_id: deviceId,
         device_name: deviceName,
-        last_sync_at: new Date().toISOString(),
+        last_sync_at: now,
+        last_seen_at: now,
       }, { onConflict: 'mess_code,device_id' });
+      console.log(`Device sync time updated for ${deviceId}`);
     } catch (e) {
       console.log('Failed to update device sync time:', e);
+    }
+  }
+
+  // Heartbeat to update device activity while app is active
+  private heartbeatInterval: number | null = null;
+  private startHeartbeat() {
+    this.stopHeartbeat();
+    this.heartbeatInterval = setInterval(() => {
+      if (this.messCode) {
+        this.updateDeviceHeartbeat().catch(e => console.log('Heartbeat failed:', e));
+      }
+    }, 45000); // 45 seconds
+  }
+
+  private stopHeartbeat() {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+  }
+
+  private async updateDeviceHeartbeat(): Promise<void> {
+    if (!this.messCode) {
+      console.log('Heartbeat: skipped - no mess code');
+      return;
+    }
+    const deviceId = await this.getDeviceId();
+    
+    try {
+      console.log(`Heartbeat: updating device ${deviceId} for mess ${this.messCode}`);
+      const { error } = await supabase.from('mess_devices')
+        .update({ last_seen_at: new Date().toISOString() })
+        .eq('mess_code', this.messCode)
+        .eq('device_id', deviceId);
+      if (error) {
+        console.log('Heartbeat: Supabase error:', error);
+      } else {
+        console.log('Heartbeat: updated successfully');
+      }
+    } catch (e) {
+      console.log('Heartbeat: failed:', e);
     }
   }
 
@@ -470,9 +614,17 @@ end if; end $$;`);
         .from('mess_devices')
         .select('*')
         .eq('mess_code', this.messCode)
-        .order('last_sync_at', { ascending: false, nullsFirst: false });
+        .order('last_seen_at', { ascending: false, nullsFirst: false });
       if (error) throw error;
-      return data || [];
+      
+      // Mark devices as online if last_seen_at is within 2 minutes
+      const now = Date.now();
+      const devices = (data || []).map(d => ({
+        ...d,
+        is_online: d.last_seen_at ? (now - new Date(d.last_seen_at).getTime()) < 120000 : false,
+      }));
+      
+      return devices;
     } catch (e) {
       console.log('Failed to get mess devices:', e);
       return [];
@@ -481,9 +633,11 @@ end if; end $$;`);
 
   async leaveMess(): Promise<void> {
     this.stopPeriodicSync();
+    this.stopHeartbeat();
     await this.running?.catch(() => {});
     this.messCode = '';
     await getDb().execAsync('DELETE FROM sync_outbox');
+    await clearSyncState();
     await AsyncStorage.multiRemove([LAST_SYNC_KEY, SERVER_SEQ_KEY, IS_SOURCE_DEVICE_KEY]);
     this.lastError = null;
     this.notifyStatus();
@@ -551,7 +705,8 @@ end if; end $$;`);
 
   async getDetailedStatus(): Promise<SyncStatus> {
     const pending = await getPendingSyncOps(this.messCode);
-    const lastSync = await AsyncStorage.getItem(LAST_SYNC_KEY);
+    const syncState = await getSyncState();
+    const lastSync = syncState?.last_successful_sync_at || null;
     console.log(`Sync: getDetailedStatus - lastSync=${lastSync}, pending=${pending.length}, isOnline=${this.isOnline}`);
     return {
       isOnline: this.isOnline,
@@ -559,6 +714,33 @@ end if; end $$;`);
       pendingChanges: pending.length,
       lastError: this.lastError,
     };
+  }
+
+  async clearStuckOperations(): Promise<number> {
+    if (!this.messCode) return 0;
+    console.log(`Sync: clearing stuck operations for mess ${this.messCode}`);
+    const cleared = await clearPendingSyncOps(this.messCode);
+    this.lastError = null;
+    this.notifyStatus();
+    return cleared;
+  }
+
+  async inspectPendingOperations(): Promise<any> {
+    if (!this.messCode) return { total: 0, byTable: {}, samples: [] };
+    console.log(`Sync: inspecting pending operations for mess ${this.messCode}`);
+    const details = await getPendingSyncOpsDetails(this.messCode);
+    console.log(`Sync: pending ops details - total=${details.total}, byTable=`, details.byTable);
+    console.log(`Sync: sample operations=`, details.samples);
+    return details;
+  }
+
+  async repairStuckOperations(): Promise<number> {
+    if (!this.messCode) return 0;
+    console.log(`Sync: repairing stuck operations for mess ${this.messCode}`);
+    const repaired = await repairStuckOperations(this.messCode);
+    this.lastError = null;
+    this.notifyStatus();
+    return repaired;
   }
 
   onStatusChange(callback: (status: SyncStatus) => void): () => void {

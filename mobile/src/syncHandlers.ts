@@ -38,6 +38,34 @@ export async function handleRemoteUpdate(event: string, data: any) {
     case 'note:delete':
       await handleNoteDelete(data);
       break;
+    case 'weekly_menu_template:create':
+    case 'weekly_menu_template:update':
+      await handleWeeklyTemplateUpdate(data);
+      break;
+    case 'weekly_menu_template:delete':
+      await handleWeeklyTemplateDelete(data);
+      break;
+    case 'weekly_menu_template_meal:create':
+    case 'weekly_menu_template_meal:update':
+      await handleWeeklyTemplateMealUpdate(data);
+      break;
+    case 'weekly_menu_template_meal:delete':
+      await handleWeeklyTemplateMealDelete(data);
+      break;
+    case 'weekly_menu_template_dish:create':
+    case 'weekly_menu_template_dish:update':
+      await handleWeeklyTemplateDishUpdate(data);
+      break;
+    case 'weekly_menu_template_dish:delete':
+      await handleWeeklyTemplateDishDelete(data);
+      break;
+    case 'meal_plan_override:create':
+    case 'meal_plan_override:update':
+      await handleMealPlanOverrideUpdate(data);
+      break;
+    case 'meal_plan_override:delete':
+      await handleMealPlanOverrideDelete(data);
+      break;
     default:
       console.log('Unknown sync event:', event);
   }
@@ -213,4 +241,76 @@ async function handleNoteUpdate(data: any) {
 
 async function handleNoteDelete(data: any) {
   await db.exec('delete from notes where id=?', [data.id]);
+}
+
+async function handleWeeklyTemplateUpdate(data: any) {
+  const existing = await db.get<any>('select id from weekly_menu_templates where id=?', [data.id]);
+  if (existing) {
+    await db.exec(`
+      update weekly_menu_templates set name=?, is_active=?, updated_at=datetime('now') where id=?
+    `, [data.name, data.is_active ?? 1, data.id]);
+  } else {
+    await db.exec(`
+      insert into weekly_menu_templates(id,name,is_active,created_at,updated_at)
+      values (?, ?, ?, datetime('now'), datetime('now'))
+    `, [data.id, data.name, data.is_active ?? 1]);
+  }
+}
+
+async function handleWeeklyTemplateDelete(data: any) {
+  await db.exec('delete from weekly_menu_templates where id=?', [data.id]);
+}
+
+async function handleWeeklyTemplateMealUpdate(data: any) {
+  const existing = await db.get<any>('select id from weekly_menu_template_meals where id=?', [data.id]);
+  if (existing) {
+    await db.exec(`
+      update weekly_menu_template_meals set template_id=?, day_of_week=?, meal_type=?, expected_people=?, notes=?, updated_at=datetime('now') where id=?
+    `, [data.template_id, data.day_of_week, data.meal_type, data.expected_people, data.notes, data.id]);
+  } else {
+    await db.exec(`
+      insert into weekly_menu_template_meals(id,template_id,day_of_week,meal_type,expected_people,notes,created_at,updated_at)
+      values (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    `, [data.id, data.template_id, data.day_of_week, data.meal_type, data.expected_people, data.notes]);
+  }
+}
+
+async function handleWeeklyTemplateMealDelete(data: any) {
+  await db.exec('delete from weekly_menu_template_meals where id=?', [data.id]);
+}
+
+async function handleWeeklyTemplateDishUpdate(data: any) {
+  const existing = await db.get<any>('select id from weekly_menu_template_dishes where id=?', [data.id]);
+  if (existing) {
+    await db.exec(`
+      update weekly_menu_template_dishes set template_meal_id=?, recipe_id=?, custom_name=?, sort_order=?, updated_at=datetime('now') where id=?
+    `, [data.template_meal_id, data.recipe_id, data.custom_name, data.sort_order, data.id]);
+  } else {
+    await db.exec(`
+      insert into weekly_menu_template_dishes(id,template_meal_id,recipe_id,custom_name,sort_order,created_at,updated_at)
+      values (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    `, [data.id, data.template_meal_id, data.recipe_id, data.custom_name, data.sort_order]);
+  }
+}
+
+async function handleWeeklyTemplateDishDelete(data: any) {
+  await db.exec('delete from weekly_menu_template_dishes where id=?', [data.id]);
+}
+
+async function handleMealPlanOverrideUpdate(data: any) {
+  const existing = await db.get<any>('select id from meal_plan_overrides where id=?', [data.id]);
+  if (existing) {
+    await db.exec(`
+      update meal_plan_overrides set mess_code=?, meal_date=?, meal_type=?, is_override=?, notes=?, updated_at=datetime('now') where id=?
+    `, [data.mess_code, data.meal_date, data.meal_type, data.is_override, data.notes, data.id]);
+  } else {
+    await db.exec(`
+      insert into meal_plan_overrides(id,mess_code,meal_date,meal_type,is_override,notes,created_at,updated_at)
+      values (?, ?, ?, ?, ?, ?, ?, ?)
+    `, [data.id, data.mess_code, data.meal_date, data.meal_type, data.is_override, data.notes, data.created_at, data.updated_at]);
+  }
+}
+
+async function handleMealPlanOverrideDelete(data: any) {
+  await db.exec('delete from meal_plan_overrides where id=?', [data.id]);
 }

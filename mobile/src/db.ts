@@ -139,6 +139,35 @@ CREATE TABLE IF NOT EXISTS notes (
   reminder_at TEXT, photo_uri TEXT,
   created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS notes_created_idx ON notes(created_at DESC);
+
+-- Synchronization state table - centralized sync state management
+CREATE TABLE IF NOT EXISTS sync_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  active_mess_code TEXT,
+  device_id TEXT,
+  last_successful_sync_at TEXT,
+  last_attempted_sync_at TEXT,
+  last_sync_error TEXT,
+  last_applied_server_seq TEXT,
+  UNIQUE(id)
+);
+
+-- Synchronization diagnostics table - track sync runs for debugging
+CREATE TABLE IF NOT EXISTS sync_diagnostics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  mess_code TEXT,
+  device_id TEXT,
+  stage TEXT,
+  status TEXT,
+  timestamp TEXT,
+  details TEXT,
+  error_code TEXT,
+  error_message TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sync_diagnostics_run ON sync_diagnostics(run_id);
+CREATE INDEX IF NOT EXISTS idx_sync_diagnostics_mess ON sync_diagnostics(mess_code);
+CREATE INDEX IF NOT EXISTS idx_sync_diagnostics_timestamp ON sync_diagnostics(timestamp DESC);
 `;
 
 // Columns added to legacy tables (CREATE IF NOT EXISTS won't alter them).
@@ -204,6 +233,8 @@ export async function initDb(): Promise<SQLite.SQLiteDatabase> {
   // Clear sync outbox before recreating triggers to remove old entries
   await db.execAsync(`DELETE FROM sync_outbox`);
   await initSyncOutbox();
+  // Initialize sync state table
+  await initSyncState();
   return db;
 }
 
@@ -687,6 +718,98 @@ export function onDbChange(l: () => void): () => void {
 }
 export function notifyDbChange() {
   changeListeners.forEach(l => { try { l(); } catch {} });
+}
+
+// ---------- sync state management ----------
+export async function initSyncState() {
+  await db!.execAsync(`
+    INSERT OR IGNORE INTO sync_state (id, active_mess_code, device_id, last_successful_sync_at, last_attempted_sync_at, last_sync_error, last_applied_server_seq)
+    VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL)
+  `);
+}
+
+export async function getSyncState() {
+  return await db!.getFirstAsync<{
+    id: number;
+    active_mess_code: string | null;
+    device_id: string | null;
+    last_successful_sync_at: string | null;
+    last_attempted_sync_at: string | null;
+    last_sync_error: string | null;
+    last_applied_server_seq: string | null;
+  }>('SELECT * FROM sync_state WHERE id = 1');
+}
+
+export async function updateSyncState(updates: {
+  active_mess_code?: string | null;
+  device_id?: string | null;
+  last_successful_sync_at?: string | null;
+  last_attempted_sync_at?: string | null;
+  last_sync_error?: string | null;
+  last_applied_server_seq?: string | null;
+}) {
+  const fields = Object.keys(updates).map(k => `${k} = ?`).join(', ');
+  const values = Object.values(updates);
+  await db!.runAsync(`UPDATE sync_state SET ${fields} WHERE id = 1`, values);
+}
+
+export async function clearSyncState() {
+  await db!.runAsync(`
+    UPDATE sync_state 
+    SET active_mess_code = NULL, device_id = NULL, last_successful_sync_at = NULL, 
+        last_attempted_sync_at = NULL, last_sync_error = NULL, last_applied_server_seq = NULL
+    WHERE id = 1
+  `);
+}
+
+// ---------- sync diagnostics ----------
+export async function logSyncDiagnostic(entry: {
+  run_id: string;
+  mess_code: string | null;
+  device_id: string | null;
+  stage: string;
+  status: 'STARTED' | 'COMPLETED' | 'FAILED';
+  details?: string;
+  error_code?: string;
+  error_message?: string;
+}) {
+  await db!.runAsync(`
+    INSERT INTO sync_diagnostics (run_id, mess_code, device_id, stage, status, timestamp, details, error_code, error_message)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    entry.run_id,
+    entry.mess_code,
+    entry.device_id,
+    entry.stage,
+    entry.status,
+    new Date().toISOString(),
+    entry.details || null,
+    entry.error_code || null,
+    entry.error_message || null,
+  ]);
+}
+
+export async function getRecentSyncDiagnostics(limit: number = 50) {
+  return await db!.getAllAsync<{
+    id: number;
+    run_id: string;
+    mess_code: string | null;
+    device_id: string | null;
+    stage: string;
+    status: string;
+    timestamp: string;
+    details: string | null;
+    error_code: string | null;
+    error_message: string | null;
+  }>(
+    `SELECT * FROM sync_diagnostics ORDER BY timestamp DESC LIMIT ?`,
+    [limit]
+  );
+}
+
+export async function clearOldSyncDiagnostics(daysToKeep: number = 7) {
+  const cutoff = new Date(Date.now() - daysToKeep * 24 * 60 * 60 * 1000).toISOString();
+  await db!.runAsync(`DELETE FROM sync_diagnostics WHERE timestamp < ?`, [cutoff]);
 }
 
 // ---------- sync outbox triggers (internal to avoid circular dependency) ----------
