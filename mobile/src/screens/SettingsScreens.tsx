@@ -269,6 +269,21 @@ export function SettingsScreen({ navigation }: any) {
     try {
       await syncService.manualSync();
       console.log('Settings: manualSync completed successfully');
+      
+      // Refresh Last Sync display directly after successful sync
+      const status = await syncService.getDetailedStatus();
+      const formatLastSync = (dateStr: string | null) => {
+        if (!dateStr) return 'Never';
+        try {
+          return new Date(dateStr).toLocaleString();
+        } catch {
+          return 'Never';
+        }
+      };
+      setLastSync(formatLastSync(status.lastSyncTime));
+      setPendingChanges(status.pendingChanges);
+      setSyncError(status.lastError);
+      
       setMsg('Sync successful');
     } catch (e: any) {
       console.error('Settings: manualSync failed', e);
