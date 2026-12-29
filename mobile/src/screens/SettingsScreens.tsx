@@ -52,12 +52,21 @@ export function SettingsScreen({ navigation }: any) {
   const [fkViolations, setFkViolations] = useState<any[]>([]);
 
   useQuery(async () => {
-    setMessName(await settingGet('mess_name'));
-    setMessNameUr(await settingGet('mess_name_ur'));
-    setDefaultPeople(await settingGet('default_people'));
-    setMessCode(await settingGet('mess_code'));
-    setPinSet(!!(await settingGet('pin_hash')));
-    setSyncEnabled((await settingGet('sync_enabled')) === 'true');
+    const loadedMessName = await settingGet('mess_name');
+    const loadedMessNameUr = await settingGet('mess_name_ur');
+    const loadedDefaultPeople = await settingGet('default_people');
+    const loadedMessCode = await settingGet('mess_code');
+    const loadedPinHash = await settingGet('pin_hash');
+    const loadedSyncEnabled = await settingGet('sync_enabled');
+    
+    console.log('Settings: loaded from app_settings - messCode=', loadedMessCode, 'syncEnabled=', loadedSyncEnabled);
+    
+    setMessName(loadedMessName);
+    setMessNameUr(loadedMessNameUr);
+    setDefaultPeople(loadedDefaultPeople);
+    setMessCode(loadedMessCode);
+    setPinSet(!!loadedPinHash);
+    setSyncEnabled(loadedSyncEnabled === 'true');
     
     // Get initial sync status
     const status = await syncService.getDetailedStatus();

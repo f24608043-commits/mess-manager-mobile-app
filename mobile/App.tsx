@@ -116,11 +116,15 @@ function Root() {
         setDbReady(true);
 
         // Initialize sync service with unique mess code (non-blocking)
+        // Only start sync if explicitly enabled by user
         const messCode = await settingGet('mess_code').catch(() => '');
         const syncEnabled = await settingGet('sync_enabled').catch(() => 'false');
         
+        console.log('App: startup - messCode=', messCode, 'syncEnabled=', syncEnabled);
+        
         if (syncEnabled === 'true' && messCode) {
           syncService.setMessCode(messCode);
+          console.log('App: sync service initialized with messCode=', messCode);
           // Trigger initial sync on app startup
           syncService.manualSync().catch(e => console.error('Initial sync failed:', e));
         }
@@ -129,7 +133,7 @@ function Root() {
 
     // Listen for app state changes (foreground/background)
     const subscription = AppState.addEventListener('change', (nextAppState) => {
-      if (nextAppState === 'active') {
+      if (nextAppState === 'active' && dbReady) {
         // App came to foreground, trigger sync if enabled
         settingGet('sync_enabled').then(syncEnabled => {
           if (syncEnabled === 'true') {
