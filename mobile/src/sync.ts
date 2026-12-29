@@ -32,7 +32,7 @@ const STOCK_TABLES = [
 // SQLite-only columns that don't exist in Supabase schema
 // These are legacy/computed columns that should not be synced
 const EXCLUDE_FROM_UPLOAD: Record<string, string[]> = {
-  categories: ['org_id'], // org_id is legacy multi-tenant
+  categories: ['org_id', 'parent_id'], // org_id is legacy multi-tenant, parent_id not in SQLite schema
   units: ['org_id'], // org_id is legacy multi-tenant
   warehouses: ['org_id'], // org_id is legacy multi-tenant
   items: ['warehouse_id', 'current_quantity', 'min_threshold'], // warehouse_id is legacy, current_quantity/min_threshold are computed
