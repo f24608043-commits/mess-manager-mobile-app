@@ -261,14 +261,17 @@ export function SettingsScreen({ navigation }: any) {
       return;
     }
     
+    console.log('Settings: manualSync called, messCode=', messCode);
     setSyncing(true);
     setSyncStatus('Syncing...');
     setSyncError(null);
     
     try {
       await syncService.manualSync();
+      console.log('Settings: manualSync completed successfully');
       setMsg('Sync successful');
     } catch (e: any) {
+      console.error('Settings: manualSync failed', e);
       setMsg('Sync failed: ' + (e?.message || e));
     } finally {
       setSyncing(false);

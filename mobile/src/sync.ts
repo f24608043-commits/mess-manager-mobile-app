@@ -145,10 +145,19 @@ class SyncService {
   }
 
   private async runSync(): Promise<void> {
-    if (!this.isOnline) return;
+    if (!this.isOnline) {
+      console.log('Sync: aborted - offline');
+      return;
+    }
+    if (!this.messCode) {
+      console.log('Sync: aborted - no mess code');
+      return;
+    }
+    
     this.lastError = null;
     const startTime = Date.now();
-    console.log(`Sync: starting at ${new Date().toISOString()}`);
+    const timestamp = new Date().toISOString();
+    console.log(`Sync: starting at ${timestamp}, messCode=${this.messCode}`);
     
     try {
       await this.pushLocalChanges();
@@ -156,9 +165,9 @@ class SyncService {
       await cleanupSyncOutbox();
       await this.updateDeviceSyncTime();
       // Only update Last Sync timestamp after successful completion
-      await AsyncStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
+      await AsyncStorage.setItem(LAST_SYNC_KEY, timestamp);
       const duration = Date.now() - startTime;
-      console.log(`Sync: completed successfully in ${duration}ms`);
+      console.log(`Sync: completed successfully in ${duration}ms, timestamp=${timestamp}`);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       this.lastError = msg;
@@ -543,6 +552,7 @@ end if; end $$;`);
   async getDetailedStatus(): Promise<SyncStatus> {
     const pending = await getPendingSyncOps(this.messCode);
     const lastSync = await AsyncStorage.getItem(LAST_SYNC_KEY);
+    console.log(`Sync: getDetailedStatus - lastSync=${lastSync}, pending=${pending.length}, isOnline=${this.isOnline}`);
     return {
       isOnline: this.isOnline,
       lastSyncTime: lastSync,
