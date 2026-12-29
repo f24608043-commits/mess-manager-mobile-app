@@ -30,11 +30,11 @@ const STOCK_TABLES = [
 ];
 
 // SQLite-only columns that don't exist in Supabase schema
-// These are legacy columns that should not be synced
+// These are legacy/computed columns that should not be synced
 const EXCLUDE_FROM_UPLOAD: Record<string, string[]> = {
-  categories: ['org_id', 'type'], // org_id is legacy multi-tenant, type is legacy
+  categories: ['org_id'], // org_id is legacy multi-tenant
   units: ['org_id'], // org_id is legacy multi-tenant
-  warehouses: ['org_id', 'type'], // org_id is legacy multi-tenant, type is legacy
+  warehouses: ['org_id'], // org_id is legacy multi-tenant
   items: ['warehouse_id', 'current_quantity', 'min_threshold'], // warehouse_id is legacy, current_quantity/min_threshold are computed
   recipes: ['org_id'], // org_id is legacy multi-tenant
 };
@@ -60,6 +60,7 @@ class SyncService {
   private statusListeners = new Set<(status: SyncStatus) => void>();
   private dataChangeListeners = new Set<() => void>();
   private deviceId: string = '';
+  private syncLock = false; // Explicit lock for sync operations
 
   constructor() {
     NetInfo.addEventListener(state => {
@@ -98,7 +99,14 @@ class SyncService {
 
   // Background syncs record the error instead of leaving an unhandled rejection
   private syncQuietly() {
-    if (this.messCode && this.isOnline) this.manualSync().catch(() => {});
+    if (this.messCode && this.isOnline) {
+      this.manualSync().catch(e => {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.log('Background sync failed:', msg);
+        this.lastError = msg;
+        this.notifyStatus();
+      });
+    }
   }
 
   private stopPeriodicSync() {
@@ -108,9 +116,30 @@ class SyncService {
 
   // Only one sync runs at a time
   manualSync(): Promise<void> {
-    if (!this.messCode) return Promise.resolve();
+    if (!this.messCode) {
+      console.log('Sync: skipped - no mess code set');
+      return Promise.resolve();
+    }
+    if (!this.isOnline) {
+      console.log('Sync: skipped - offline');
+      this.lastError = 'Device is offline';
+      this.notifyStatus();
+      return Promise.resolve();
+    }
+    if (this.syncLock) {
+      console.log('Sync: skipped - sync lock is held');
+      return Promise.resolve();
+    }
     if (!this.running) {
-      this.running = this.runSync().finally(() => { this.running = null; });
+      this.syncLock = true;
+      console.log('Sync: starting manual sync, lock acquired');
+      this.running = this.runSync().finally(() => { 
+        this.running = null; 
+        this.syncLock = false;
+        console.log('Sync: lock released');
+      });
+    } else {
+      console.log('Sync: already running, returning existing promise');
     }
     return this.running;
   }
@@ -126,6 +155,7 @@ class SyncService {
       await this.pullRemoteChanges();
       await cleanupSyncOutbox();
       await this.updateDeviceSyncTime();
+      // Only update Last Sync timestamp after successful completion
       await AsyncStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
       const duration = Date.now() - startTime;
       console.log(`Sync: completed successfully in ${duration}ms`);
@@ -133,6 +163,7 @@ class SyncService {
       const msg = e instanceof Error ? e.message : String(e);
       this.lastError = msg;
       console.log(`Sync: failed after ${Date.now() - startTime}ms - ${msg}`);
+      // Do NOT update Last Sync timestamp on failure
       if (/schema cache|does not exist/i.test(msg)) await this.printSchemaSql();
       throw e;
     } finally {
@@ -279,8 +310,14 @@ end if; end $$;`);
     const cursors = await this.getServerSeqs();
     let changed = false;
     let stockChanged = false;
+    let totalPulled = 0;
+    let totalDeleted = 0;
+
+    console.log(`Sync: starting pull, cursors: ${JSON.stringify(cursors)}`);
 
     for (const table of SYNC_TABLES) {
+      let tableCount = 0;
+      let tableDeleted = 0;
       for (;;) {
         // Deleted rows are included so deletions reach this device
         const { data, error } = await supabase.from(table).select('*')
@@ -291,6 +328,11 @@ end if; end $$;`);
         if (error) throw new Error(`Pull ${table} failed: ${error.message}`);
         if (!data?.length) break;
 
+        const deletedCount = data.filter(r => r.deleted_at).length;
+        tableCount += data.length;
+        tableDeleted += deletedCount;
+        
+        console.log(`Sync: applying ${data.length} changes to ${table} (${deletedCount} deleted)`);
         await this.applyRemoteChanges(table, data);
         cursors[table] = data[data.length - 1].server_seq;
         await AsyncStorage.setItem(SERVER_SEQ_KEY, JSON.stringify(cursors));
@@ -298,10 +340,23 @@ end if; end $$;`);
         if (STOCK_TABLES.includes(table)) stockChanged = true;
         if (data.length < PAGE) break;
       }
+      
+      if (tableCount > 0) {
+        console.log(`Sync: pulled ${tableCount} records from ${table} (${tableDeleted} deleted)`);
+        totalPulled += tableCount;
+        totalDeleted += tableDeleted;
+      } else {
+        console.log(`Sync: no new records for ${table}`);
+      }
     }
 
     if (stockChanged) await rebuildStockBalances();
-    if (changed) this.dataChangeListeners.forEach(cb => cb());
+    if (changed) {
+      this.dataChangeListeners.forEach(cb => cb());
+      console.log(`Sync: pull complete - ${totalPulled} downloaded, ${totalDeleted} deleted`);
+    } else {
+      console.log(`Sync: pull complete - no new changes`);
+    }
   }
 
   private async applyRemoteChanges(table: string, records: any[]): Promise<void> {
@@ -311,26 +366,49 @@ end if; end $$;`);
 
     await dropSyncTriggers(); // so remote rows are not queued again
     try {
+      let appliedCount = 0;
+      let deletedCount = 0;
+      
       for (const record of records) {
         if (record.deleted_at) {
           await db.runAsync(`DELETE FROM ${table} WHERE id = ?`, [record.id]);
+          deletedCount++;
           continue;
         }
-        // Keep only columns this SQLite table actually has
-        const cols = localColumns.filter(c => localName(table, cloudName(table, c)) in record || c in record);
-        const values = cols.map(c => {
-          const cloudCol = cloudName(table, c);
-          const v = record[cloudCol] ?? record[c];
-          return typeof v === 'boolean' ? Number(v) : v;
-        });
+        
+        // Build column list: only columns that exist in local SQLite table
+        const cols: string[] = [];
+        const values: any[] = [];
+        
+        for (const localCol of localColumns) {
+          // Skip sync metadata columns that don't exist in Supabase
+          if (localCol === 'server_seq') continue;
+          
+          // Get value from record (either by local name or cloud name - they're the same now)
+          const value = record[localCol];
+          if (value !== undefined) {
+            cols.push(localCol);
+            values.push(typeof value === 'boolean' ? Number(value) : value);
+          }
+        }
+        
+        if (cols.length === 0 || !cols.includes('id')) {
+          console.log(`Sync: skipping record for ${table} - no valid columns`);
+          continue;
+        }
+        
         const updates = cols.filter(c => c !== 'id')
           .map(c => `"${c}" = excluded."${c}"`).join(', ');
+        
         await db.runAsync(
           `INSERT INTO ${table} (${cols.map(c => `"${c}"`).join(', ')})
            VALUES (${cols.map(() => '?').join(', ')})
            ON CONFLICT(id) DO ${updates ? `UPDATE SET ${updates}` : 'NOTHING'}`,
           values);
+        appliedCount++;
       }
+      
+      console.log(`Sync: applied ${appliedCount} records to ${table}, deleted ${deletedCount}`);
     } finally {
       await initSyncOutbox();
     }
@@ -404,16 +482,19 @@ end if; end $$;`);
 
   async resetSyncCursors(): Promise<void> {
     await AsyncStorage.removeItem(SERVER_SEQ_KEY);
+    console.log('Sync: reset server_seq cursors');
   }
 
   async markAsSourceDevice(): Promise<void> {
     await AsyncStorage.setItem(IS_SOURCE_DEVICE_KEY, 'true');
+    console.log('Sync: marked as source device');
   }
 
   async markAsJoiningDevice(): Promise<void> {
     await AsyncStorage.setItem(IS_SOURCE_DEVICE_KEY, 'false');
     await this.resetSyncCursors(); // Reset cursors to download all data from start
     await getDb().execAsync('DELETE FROM sync_outbox');
+    console.log('Sync: marked as joining device, cursors reset');
   }
 
   async addAllExistingToOutbox(): Promise<void> {
@@ -448,13 +529,11 @@ end if; end $$;`);
         await db.execAsync(`DELETE FROM ${table}`);
       }
       await rebuildStockBalances();
+      console.log('Sync: cleared all local data');
     } finally {
       await initSyncOutbox();
+      console.log('Sync: re-enabled sync triggers');
     }
-  }
-
-  async resetSyncCursors(): Promise<void> {
-    await AsyncStorage.multiRemove([SERVER_SEQ_KEY, LAST_SYNC_KEY]);
   }
 
   getStatus(): SyncStatus {

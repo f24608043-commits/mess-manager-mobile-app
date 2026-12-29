@@ -61,14 +61,22 @@ export function SettingsScreen({ navigation }: any) {
     
     // Get initial sync status
     const status = await syncService.getDetailedStatus();
-    setLastSync(status.lastSyncTime || '');
+    const formatLastSync = (dateStr: string | null) => {
+      if (!dateStr) return 'Never';
+      try {
+        return new Date(dateStr).toLocaleString();
+      } catch {
+        return 'Never';
+      }
+    };
+    setLastSync(formatLastSync(status.lastSyncTime));
     setIsOnline(status.isOnline);
     setPendingChanges(status.pendingChanges);
     setSyncError(status.lastError);
     
     // Subscribe to sync status changes
     const unsubscribe = syncService.onStatusChange((s) => {
-      setLastSync(s.lastSyncTime ? new Date(s.lastSyncTime).toLocaleString() : 'Never');
+      setLastSync(formatLastSync(s.lastSyncTime));
       setIsOnline(s.isOnline);
       setPendingChanges(s.pendingChanges);
       setSyncError(s.lastError);
@@ -201,11 +209,14 @@ export function SettingsScreen({ navigation }: any) {
             setSyncStatus('Clearing local data...');
             await syncService.clearSyncedData();
             
-            setSyncStatus('Downloading data...');
+            setSyncStatus('Preparing sync...');
+            // Set mess code first to enable sync service
             await syncService.setMessCode(code);
+            // Then mark as joining device to reset cursors for full download
             await syncService.markAsJoiningDevice();
             await syncService.registerDevice();
-            await syncService.resetSyncCursors();
+            
+            setSyncStatus('Downloading data...');
             await syncService.manualSync();
             
             // Save settings only after successful download
